@@ -3283,3 +3283,132 @@ body.dark-mode #tab-new-logic .mis-barbg {
   color: #0f172a;
   background: #fff;
 }
+
+/* ==========================================================================
+   Trend Date Range Toolbar (Performance Trend View)
+   ========================================================================== */
+.trend-filter-card {
+  background: var(--bg-card, #ffffff);
+  border: 1px solid var(--border-color, #e2e8f0);
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+}
+
+.trend-date-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.trend-date-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.trend-date-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 750;
+  color: var(--text-primary, #1e293b);
+  white-space: nowrap;
+}
+
+.trend-pill-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--bg-primary, #f1f5f9);
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color, #e2e8f0);
+}
+
+.trend-pill-btn {
+  background: transparent;
+  color: var(--text-secondary, #64748b);
+  border: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+  font-family: inherit;
+}
+
+.trend-pill-btn:hover {
+  color: var(--navy, #004b87);
+  background: rgba(0, 75, 135, 0.08);
+}
+
+.trend-pill-btn.active {
+  background: var(--navy, #004b87);
+  color: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 75, 135, 0.3);
+}
+
+.trend-date-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.trend-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.trend-input-wrap label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-muted, #94a3b8);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.trend-date-input {
+  background: var(--bg-card, #ffffff);
+  border: 1px solid var(--border-color, #cbd5e1);
+  color: var(--text-primary, #1e293b);
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  font-family: inherit;
+  outline: none;
+  transition: all 0.15s ease;
+}
+
+.trend-date-input:focus {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.15);
+}
+
+.trend-reset-btn {
+  background: var(--bg-primary, #f1f5f9);
+  color: var(--text-secondary, #64748b);
+  border: 1px solid var(--border-color, #cbd5e1);
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+  font-family: inherit;
+}
+
+.trend-reset-btn:hover {
+  background: #fee2e2;
+  color: #dc2626;
+  border-color: #fca5a5;
+}

@@ -2080,6 +2080,38 @@
 
             <!-- Right Panel: Visual charts -->
             <div class="trend-col-right">
+              <!-- Date Range Filter Toolbar -->
+              <div class="panel-card trend-filter-card">
+                <div class="trend-date-toolbar">
+                  <div class="trend-date-left">
+                    <span class="trend-date-label">
+                      <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+                      <span>Date Range:</span>
+                    </span>
+                    <div class="trend-pill-group">
+                      <button type="button" class="trend-pill-btn active" data-preset="all" onclick="setTrendDatePreset('all')">All</button>
+                      <button type="button" class="trend-pill-btn" data-preset="7d" onclick="setTrendDatePreset('7d')">7D</button>
+                      <button type="button" class="trend-pill-btn" data-preset="15d" onclick="setTrendDatePreset('15d')">15D</button>
+                      <button type="button" class="trend-pill-btn" data-preset="30d" onclick="setTrendDatePreset('30d')">30D</button>
+                      <button type="button" class="trend-pill-btn" data-preset="this_month" onclick="setTrendDatePreset('this_month')">This Month</button>
+                    </div>
+                  </div>
+                  <div class="trend-date-right">
+                    <div class="trend-input-wrap">
+                      <label for="trend-date-start">From</label>
+                      <input type="date" id="trend-date-start" class="trend-date-input" onchange="onTrendCustomDateChange()">
+                    </div>
+                    <div class="trend-input-wrap">
+                      <label for="trend-date-end">To</label>
+                      <input type="date" id="trend-date-end" class="trend-date-input" onchange="onTrendCustomDateChange()">
+                    </div>
+                    <button type="button" class="trend-reset-btn" id="trend-date-reset-btn" onclick="setTrendDatePreset('all')" title="Reset date range">
+                      ✕ Reset
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               <!-- Chart 1: Uptime Trends -->
               <div class="panel-card">
                 <div class="panel-card-header">
@@ -2092,7 +2124,7 @@
               </div>
 
               <!-- Chart 2: Status Breakdown Counts -->
-              <div class="panel-card" style="margin-top: 1.5rem;">
+              <div class="panel-card">
                 <div class="panel-card-header">
                   <span class="panel-card-title">Outlet Uptime Status Trend</span>
                   <span class="panel-card-subtitle" id="status-chart-subtitle">Online, Partial & Offline Count Distributions</span>

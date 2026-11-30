@@ -602,6 +602,120 @@ async function loadUploadHistory() {
   window.renderHistoryAndCharts(records);
 }
 
+// ---------------------------------------------------------------------------
+// Date Range Filter Controls for Trend View
+// ---------------------------------------------------------------------------
+window.trendDatePreset = 'all';
+
+window.setTrendDatePreset = async function(preset) {
+  window.trendDatePreset = preset;
+  
+  // Highlight active pill button
+  document.querySelectorAll('.trend-pill-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.preset === preset);
+  });
+  
+  const startInput = document.getElementById('trend-date-start');
+  const endInput = document.getElementById('trend-date-end');
+  
+  if (preset === 'all') {
+    if (startInput) startInput.value = '';
+    if (endInput) endInput.value = '';
+    await window.renderHistoryAndCharts();
+    return;
+  }
+  
+  let records = await DB.getAllRecords();
+  records = scopeTrendRecords(records);
+  const dates = records.map(r => r.date).filter(Boolean).sort();
+  
+  const todayStr = new Date().toISOString().substring(0, 10);
+  const latestDateStr = dates.length ? dates[dates.length - 1] : todayStr;
+  const latestDate = new Date(latestDateStr + 'T12:00:00');
+  
+  let startDate = new Date(latestDate);
+  if (preset === '7d') {
+    startDate.setDate(latestDate.getDate() - 6);
+  } else if (preset === '15d') {
+    startDate.setDate(latestDate.getDate() - 14);
+  } else if (preset === '30d') {
+    startDate.setDate(latestDate.getDate() - 29);
+  } else if (preset === 'this_month') {
+    startDate = new Date(latestDate.getFullYear(), latestDate.getMonth(), 1);
+  }
+  
+  const formatDate = d => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+  
+  const startStr = formatDate(startDate);
+  const endStr = latestDateStr;
+  
+  if (startInput) startInput.value = startStr;
+  if (endInput) endInput.value = endStr;
+  
+  await window.renderHistoryAndCharts(records);
+};
+
+window.onTrendCustomDateChange = async function() {
+  const startInput = document.getElementById('trend-date-start');
+  const endInput = document.getElementById('trend-date-end');
+  let start = startInput ? startInput.value : '';
+  let end = endInput ? endInput.value : '';
+  
+  if (start && end && start > end) {
+    const temp = start;
+    start = end;
+    end = temp;
+    if (startInput) startInput.value = start;
+    if (endInput) endInput.value = end;
+  }
+  
+  // Clear preset active classes unless both are empty (which means 'all')
+  document.querySelectorAll('.trend-pill-btn').forEach(btn => {
+    if (!start && !end) {
+      btn.classList.toggle('active', btn.dataset.preset === 'all');
+    } else {
+      btn.classList.remove('active');
+    }
+  });
+  
+  await window.renderHistoryAndCharts();
+};
+
+function updateChartSubtitles(chartRecords, startDate, endDate) {
+  const uptimeSub = document.getElementById('uptime-chart-subtitle');
+  const statusSub = document.getElementById('status-chart-subtitle');
+  
+  let rangeLabel = '';
+  if (startDate && endDate) {
+    rangeLabel = `${formatDateShort(startDate)} – ${formatDateShort(endDate)}`;
+  } else if (startDate) {
+    rangeLabel = `From ${formatDateShort(startDate)}`;
+  } else if (endDate) {
+    rangeLabel = `Up to ${formatDateShort(endDate)}`;
+  }
+  
+  const countLabel = chartRecords.length ? `${chartRecords.length} data point${chartRecords.length === 1 ? '' : 's'}` : 'No data in range';
+  
+  if (uptimeSub) {
+    uptimeSub.textContent = rangeLabel ? `Overall, MPD & Tank Uptime Over Time • ${rangeLabel} (${countLabel})` : `Overall, MPD & Tank Uptime Over Time (${countLabel})`;
+  }
+  if (statusSub) {
+    statusSub.textContent = rangeLabel ? `Online, Partial & Offline Count Distributions • ${rangeLabel}` : 'Online, Partial & Offline Count Distributions';
+  }
+}
+
+function formatDateShort(dateStr) {
+  if (!dateStr) return '';
+  const d = new Date(dateStr + 'T12:00:00');
+  if (isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
 window.renderHistoryAndCharts = async function(recordsList) {
   let records = recordsList;
   if (!records) {
@@ -609,7 +723,24 @@ window.renderHistoryAndCharts = async function(recordsList) {
   }
   records = scopeTrendRecords(records);
   
-  const granularity = document.getElementById('trend-granularity-select').value;
+  const granularitySelect = document.getElementById('trend-granularity-select');
+  const granularity = granularitySelect ? granularitySelect.value : 'dayend';
+
+  // Update date picker min and max constraints if not already set
+  const startInput = document.getElementById('trend-date-start');
+  const endInput = document.getElementById('trend-date-end');
+  if (records.length && startInput && endInput) {
+    const dates = records.map(r => r.date).filter(Boolean).sort();
+    if (dates.length) {
+      if (!startInput.min) startInput.min = dates[0];
+      if (!startInput.max) startInput.max = dates[dates.length - 1];
+      if (!endInput.min) endInput.min = dates[0];
+      if (!endInput.max) endInput.max = dates[dates.length - 1];
+    }
+  }
+
+  const startDate = startInput ? startInput.value : '';
+  const endDate = endInput ? endInput.value : '';
   
   // Compute Day End records (latest record for each date)
   const dayEndMap = {};
@@ -618,28 +749,48 @@ window.renderHistoryAndCharts = async function(recordsList) {
       dayEndMap[rec.date] = rec;
     }
   });
+
+  // Filter records by Date Range
+  let filteredRawRecords = records;
+  let filteredDayEndRecords = Object.values(dayEndMap);
+  
+  if (startDate || endDate) {
+    filteredRawRecords = records.filter(rec => {
+      if (startDate && rec.date < startDate) return false;
+      if (endDate && rec.date > endDate) return false;
+      return true;
+    });
+    filteredDayEndRecords = filteredDayEndRecords.filter(rec => {
+      if (startDate && rec.date < startDate) return false;
+      if (endDate && rec.date > endDate) return false;
+      return true;
+    });
+  }
   
   // History table displays raw records depending on selection:
   // If 'all', displays all uploads. Otherwise, displays day-end records.
   let tableRecords = [];
   if (granularity === 'all') {
-    tableRecords = [...records].sort((a, b) => b.timestamp - a.timestamp);
+    tableRecords = [...filteredRawRecords].sort((a, b) => b.timestamp - a.timestamp);
   } else {
-    tableRecords = Object.values(dayEndMap).sort((a, b) => b.timestamp - a.timestamp);
+    tableRecords = [...filteredDayEndRecords].sort((a, b) => b.timestamp - a.timestamp);
   }
   renderHistoryTable(tableRecords, dayEndMap);
   
   // Prepare chart records:
   // First, extract day-end records sorted ascending
-  const dayEndRecords = Object.values(dayEndMap).sort((a, b) => a.timestamp - b.timestamp);
+  const dayEndRecords = [...filteredDayEndRecords].sort((a, b) => a.timestamp - b.timestamp);
   
   // Then group them based on granularity
   let chartRecords = [];
   if (granularity === 'all') {
-    chartRecords = [...records].sort((a, b) => a.timestamp - b.timestamp);
+    chartRecords = [...filteredRawRecords].sort((a, b) => a.timestamp - b.timestamp);
   } else {
     chartRecords = groupRecords(dayEndRecords, granularity);
   }
+  
+  // Update subtitles on chart headers
+  updateChartSubtitles(chartRecords, startDate, endDate);
   
   // Render Trend Charts
   renderTrendCharts(chartRecords, granularity);
@@ -725,7 +876,7 @@ function renderHistoryTable(records, dayEndMap) {
   tbody.innerHTML = '';
   
   if (records.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem;">No upload history available.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--text-muted); font-size: 0.85rem;">No upload history available for the selected period.</td></tr>`;
     return;
   }
   
@@ -876,6 +1027,10 @@ function renderTrendCharts(records, granularity) {
   if (uptimeChartInstance) {
     uptimeChartInstance.destroy();
   }
+
+  const allUptimeNumbers = [...uptimeVals, ...mpdUptimeVals, ...tankUptimeVals].map(Number).filter(v => Number.isFinite(v));
+  const minUptime = allUptimeNumbers.length ? Math.min(...allUptimeNumbers) : 80;
+  const yMin = minUptime < 80 ? Math.max(0, Math.floor(minUptime / 5) * 5) : 80;
   
   uptimeChartInstance = new Chart(uptimeCtx, {
     type: 'line',
@@ -888,7 +1043,7 @@ function renderTrendCharts(records, granularity) {
           borderColor: '#6366f1',
           backgroundColor: 'rgba(99, 102, 241, 0.05)',
           borderWidth: 2,
-          pointRadius: records.length > 25 ? 0 : 3.5,
+          pointRadius: records.length > 25 ? (records.length > 40 ? 0 : 2) : 3.5,
           pointBackgroundColor: '#6366f1',
           fill: true,
           tension: 0.15
@@ -898,7 +1053,7 @@ function renderTrendCharts(records, granularity) {
           data: mpdUptimeVals,
           borderColor: '#3b82f6',
           borderWidth: 1.5,
-          pointRadius: records.length > 25 ? 0 : 2.5,
+          pointRadius: records.length > 25 ? (records.length > 40 ? 0 : 2) : 2.5,
           pointBackgroundColor: '#3b82f6',
           fill: false,
           tension: 0.15
@@ -908,7 +1063,7 @@ function renderTrendCharts(records, granularity) {
           data: tankUptimeVals,
           borderColor: '#14b8a6',
           borderWidth: 1.5,
-          pointRadius: records.length > 25 ? 0 : 2.5,
+          pointRadius: records.length > 25 ? (records.length > 40 ? 0 : 2) : 2.5,
           pointBackgroundColor: '#14b8a6',
           fill: false,
           tension: 0.15
@@ -930,7 +1085,7 @@ function renderTrendCharts(records, granularity) {
           ticks: { color: textColor, font: { family: 'Inter', size: 8 } }
         },
         y: {
-          min: 80,
+          min: yMin,
           max: 100,
           grid: { color: gridColor },
           ticks: {
