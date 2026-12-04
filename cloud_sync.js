@@ -732,7 +732,8 @@
       var active = document.querySelector('.tab-panel.active');
       var id = active ? active.id : '';
       if (id === 'tab-performance-trend' && typeof window.loadUploadHistory === 'function') window.loadUploadHistory();
-      if (typeof window.onOutletHistoryDataUpdated === 'function') window.onOutletHistoryDataUpdated();
+      // While downloading many days, rebuild Outlet History after the newest first batch and at the end (prevents mobile thrashing)
+      if ((final || Hst.done <= 6) && typeof window.onOutletHistoryDataUpdated === 'function') window.onOutletHistoryDataUpdated();
       if (id === 'tab-comparison' && typeof window.render3DayComparison === 'function') window.render3DayComparison({ reload: true });
       if (final && Hst.total > 3) toast('Shared history updated (' + Hst.done + ' day' + (Hst.done > 1 ? 's' : '') + ').', 'success');
     }, final ? 200 : 1500);

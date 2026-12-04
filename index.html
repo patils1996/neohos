@@ -2347,6 +2347,7 @@
         }
       }
       if (window.uiSetPageTitle) window.uiSetPageTitle(targetTabId, activeItem);
+      if (window.ensureTabRendered) window.ensureTabRendered(targetTabId, true);
 
       if (targetTabId === 'tab-ro-explorer') {
         if (window.populateFilters) window.populateFilters();

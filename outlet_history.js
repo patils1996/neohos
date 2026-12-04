@@ -30,7 +30,8 @@
 
   var H = 3600000, D = 86400000;
   var HOLD = 6 * H, BRIDGE = 72 * H;
-  var PAGE = 150;
+  function pageSize() { return (typeof window !== 'undefined' && (window.innerWidth || 1024) <= 768) ? 35 : 80; }
+  function nextTick() { return new Promise(function (r) { setTimeout(r, 0); }); }
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var PERIODS = [
     { key: 'today', label: 'Today', days: 1 },
@@ -43,14 +44,17 @@
   ];
   var PREF_KEY = 'bpcl_outlet_history_prefs';
   var BASIS_LABEL = { equipment: 'Equipment', twoslot: '2 Slot Uptime' };
+  var ST_CODE = { Online: 1, Partial: 2, Offline: 3 };
+  var CODE_ST = [null, 'Online', 'Partial', 'Offline'];
+  function codeOf(st) { return ST_CODE[st] || 0; }
+  function packCode(eqSt, tsSt) { return (codeOf(eqSt) << 2) | codeOf(tsSt); }
 
   var state = {
     period: 'today',
     basis: 'equipment', // 'equipment' | 'twoslot'
     sort: { field: 'downFor', asc: false },
-    shown: PAGE,
-    models: {},        // cached by basis: { equipment?: ..., twoslot?: ... }
-    model: null,       // { ros: Map roid -> {meta, segs, firstT}, firstT, snapshots, sources }
+    shown: pageSize(),
+    model: null,       // { basis, ros: Map roid -> {info, ts, pk, segs, firstT, streak}, firstT, snapshots, sources }
     rows: [],          // computed rows for the current period
     filtered: [],
     building: null,
@@ -153,11 +157,18 @@
     return !!(b && typeof b.size === 'number' && b.size < 200 && /^Belgaum_Territory_RawData_/.test(rec.filename || ''));
   }
 
-  async function loadHistoryRecords() {
+  async function streamHistoryRecords(onRec) {
     var db = (typeof DB !== 'undefined') ? DB : window.DB;
-    if (!db) return [];
-    try { if (!db.db) await db.open(); } catch (e) { return []; }
-    try { return await db.getAllRecords(); } catch (e) { console.warn('[OutletHistory] history read failed', e); return []; }
+    if (!db) return;
+    try { if (!db.db) await db.open(); } catch (e) { return; }
+    try {
+      if (typeof db.forEachRecord === 'function') {
+        await db.forEachRecord(onRec);
+      } else {
+        var list = await db.getAllRecords();
+        for (var i = 0; i < list.length; i++) onRec(list[i]);
+      }
+    } catch (e) { console.warn('[OutletHistory] history read failed', e); }
   }
   async function loadCaptures() {
     var db = (typeof DB !== 'undefined') ? DB : window.DB;
@@ -167,10 +178,78 @@
     return caps && typeof caps === 'object' ? caps : {};
   }
 
+  function sortPaired(ts, pk) {
+    var n = ts.length;
+    if (n < 2) return;
+    var isAsc = true, isDesc = true;
+    for (var i = 1; i < n; i++) {
+      if (ts[i] < ts[i - 1]) isAsc = false;
+      if (ts[i] > ts[i - 1]) isDesc = false;
+      if (!isAsc && !isDesc) break;
+    }
+    if (isAsc) return;
+    if (isDesc) { ts.reverse(); pk.reverse(); return; }
+    var idx = new Array(n);
+    for (var j = 0; j < n; j++) idx[j] = j;
+    idx.sort(function (a, b) { return ts[a] - ts[b]; });
+    var nTs = new Array(n), nPk = new Array(n);
+    for (var k = 0; k < n; k++) { nTs[k] = ts[idx[k]]; nPk[k] = pk[idx[k]]; }
+    for (var m = 0; m < n; m++) { ts[m] = nTs[m]; pk[m] = nPk[m]; }
+  }
+
+  function buildSegmentsFromPacked(ts, pk, basis, now) {
+    var segs = [], shift = basis === 'equipment' ? 2 : 0;
+    function push(s, e, st) {
+      if (e <= s) return;
+      var last = segs[segs.length - 1];
+      if (last && last.st === st && last.e >= s) { if (e > last.e) last.e = e; return; }
+      if (last && s < last.e) s = last.e;
+      if (e <= s) return;
+      segs.push({ s: s, e: e, st: st });
+    }
+    for (var i = 0; i < ts.length; i++) {
+      var st = CODE_ST[(pk[i] >> shift) & 3];
+      if (!st) continue;
+      var t = ts[i];
+      var j = i + 1;
+      while (j < ts.length && !CODE_ST[(pk[j] >> shift) & 3]) j++;
+      var hasNext = j < ts.length;
+      var end = hasNext ? ts[j] : now;
+      var nextSt = hasNext ? CODE_ST[(pk[j] >> shift) & 3] : null;
+      if (end < t) continue;
+      var gap = end - t;
+      if (gap <= HOLD || (hasNext && nextSt === st && gap <= BRIDGE)) push(t, end, st);
+      else { push(t, t + HOLD, st); push(t + HOLD, end, 'NoData'); }
+    }
+    return segs;
+  }
+
+  function firstTimeForBasis(ts, pk, basis) {
+    var shift = basis === 'equipment' ? 2 : 0;
+    for (var i = 0; i < ts.length; i++) {
+      if ((pk[i] >> shift) & 3) return ts[i];
+    }
+    return null;
+  }
+
+  function rebuildModelForBasis(model, basis) {
+    if (!model || !model.ros) return;
+    var firstT = Infinity;
+    model.ros.forEach(function (ro) {
+      var ft = firstTimeForBasis(ro.ts, ro.pk, basis);
+      if (ft != null && ft < firstT) firstT = ft;
+      var segs = buildSegmentsFromPacked(ro.ts, ro.pk, basis, model.builtAt);
+      ro.segs = segs;
+      ro.firstT = ft;
+      ro.streak = streakOf(segs, ft);
+    });
+    model.firstT = isFinite(firstT) ? firstT : null;
+    model.basis = basis;
+  }
+
   async function buildModel(basis) {
     basis = basis || state.basis;
     var now = Date.now();
-    var records = await loadHistoryRecords();
     var captures = await loadCaptures();
     var live = Array.isArray(window.calculatedROs) ? window.calculatedROs : [];
     var maps = window.activeMappings || {};
@@ -183,20 +262,22 @@
       live.forEach(function (ro) { var id = cleanId(ro.roid); if (id) universe.set(id, ro); });
     }
 
-    var obs = new Map();   // roid -> [[t, status], ...]
+    var obs = new Map();   // roid -> { ts: number[], pk: number[] }
     var meta = new Map();  // roid -> info from history rows (fallback when not in live data)
-    var snapshots = 0, firstT = Infinity, sources = { sync: 0, archive: 0, capture: 0 };
+    var snapshots = 0, sources = { sync: 0, archive: 0, capture: 0 };
 
-    function add(id, t, st) {
-      if (!st || !id) return;
+    function addPacked(id, t, eqSt, tsSt) {
+      if (!id) return;
+      var pk = packCode(eqSt, tsSt);
+      if (!pk) return;
       if (universe && !universe.has(id)) return;
       var a = obs.get(id);
-      if (!a) { a = []; obs.set(id, a); }
-      a.push([t, st]);
-      if (t < firstT) firstT = t;
+      if (!a) { a = { ts: [], pk: [] }; obs.set(id, a); }
+      a.ts.push(t);
+      a.pk.push(pk);
     }
 
-    records.forEach(function (rec) {
+    await streamHistoryRecords(function (rec) {
       if (!rec || !Array.isArray(rec.rawData) || !rec.rawData.length || isMock(rec)) return;
       var t = +rec.timestamp;
       var da = +rec.dataAt;
@@ -205,13 +286,19 @@
       snapshots++;
       if (/HistoryArchive/i.test(rec.filename || '') || (rec.rawData[0] && rec.rawData[0].onb_mpd === undefined && rec.rawData[0].ro_online_status === undefined)) sources.archive++;
       else sources.sync++;
-      rec.rawData.forEach(function (r) {
+      var raw = rec.rawData;
+      for (var i = 0; i < raw.length; i++) {
+        var r = raw[i];
         var id = cleanId(r.roid);
-        if (!id) return;
-        if (!universe && window.GlobalScope && !GlobalScope.matchRow(r)) return;
-        add(id, t, statusOf(r, basis));
-        if (!universe && !meta.has(id) && (r.outlet_name || r.sales_area)) meta.set(id, r);
-      });
+        if (!id) continue;
+        if (!universe && window.GlobalScope && !GlobalScope.matchRow(r)) continue;
+        addPacked(id, t, equipmentStatus(r), twoSlotStatus(r));
+        if (!universe && !meta.has(id) && (r.outlet_name || r.sales_area)) meta.set(id, {
+          outlet_name: r.outlet_name, sales_area: r.sales_area, vendor: r.vendor,
+          eo_name: r.eo_name, so_name: r.so_name, mst_name: r.mst_name,
+          iot_status: r.iot_status, territory: r.territory
+        });
+      }
     });
 
     Object.keys(captures).forEach(function (date) {
@@ -224,7 +311,7 @@
         var r = snap.records[cc];
         var id = cleanId(cc);
         if (!universe && window.GlobalScope && !GlobalScope.match(r.territory)) return;
-        add(id, t, basis === 'equipment' ? (r.eq || r.colv || null) : (r.colv || r.eq || null));
+        addPacked(id, t, r.eq || r.colv || null, r.colv || r.eq || null);
         if (!universe && !meta.has(id)) meta.set(id, { outlet_name: r.name, sales_area: r.area, vendor: r.vendor, territory: r.territory });
       });
     });
@@ -234,17 +321,17 @@
     if (useLive) {
       var fr = window.DataFreshness ? DataFreshness.get() : {};
       var syncedAt = (window.__sheetSync && +window.__sheetSync.at) || now;
-      // the loaded data is "as of" the sheet's last-updated time (a cached copy may be old)
       liveT = (+fr.dataAt && +fr.dataAt <= now) ? +fr.dataAt : syncedAt;
       if (liveT > now) liveT = now;
-      live.forEach(function (ro) { add(cleanId(ro.roid), liveT, statusOf(ro, basis)); });
+      live.forEach(function (ro) { addPacked(cleanId(ro.roid), liveT, equipmentStatus(ro), twoSlotStatus(ro)); });
     }
 
     var ros = new Map();
+    var firstT = Infinity;
     var ids = universe ? Array.from(universe.keys()) : Array.from(obs.keys());
     ids.forEach(function (id) {
-      var a = obs.get(id) || [];
-      a.sort(function (x, y) { return x[0] - y[0]; });
+      var pair = obs.get(id) || { ts: [], pk: [] };
+      sortPaired(pair.ts, pair.pk);
       var src = (universe && universe.get(id)) || meta.get(id) || {};
       var m = maps[id] || {};
       var info = {
@@ -265,11 +352,13 @@
         if (u.role === 'so' && info.so !== u.username) return;
         if (u.role === 'vendor' && info.vendor !== u.username) return;
       }
-      var segs = buildSegments(a, now);
-      ros.set(id, { info: info, segs: segs, firstT: a.length ? a[0][0] : null, readings: a.length, streak: streakOf(segs, a.length ? a[0][0] : null) });
+      var ft = firstTimeForBasis(pair.ts, pair.pk, basis);
+      if (ft != null && ft < firstT) firstT = ft;
+      var segs = buildSegmentsFromPacked(pair.ts, pair.pk, basis, now);
+      ros.set(id, { info: info, ts: pair.ts, pk: pair.pk, segs: segs, firstT: ft, readings: pair.ts.length, streak: streakOf(segs, ft) });
     });
 
-    return { ros: ros, firstT: isFinite(firstT) ? firstT : null, snapshots: snapshots, sources: sources, liveT: liveT, builtAt: now };
+    return { basis: basis, ros: ros, firstT: isFinite(firstT) ? firstT : null, snapshots: snapshots, sources: sources, liveT: liveT, builtAt: now };
   }
 
   // Readings -> continuous segments [{s, e, st}] up to now
@@ -416,6 +505,30 @@
     return out;
   }
 
+  // Zero-allocation day count helper (avoids allocating days × ROs objects)
+  function countDays(segs, days) {
+    var n = days.length;
+    if (!n || !segs.length) return { seen: 0, down: 0 };
+    var daysSeen = 0, daysDown = 0, sIdx = 0;
+    for (var k = 0; k < n; k++) {
+      var ds = days[k], de = addDays(ds, 1), cov = 0, down = 0;
+      while (sIdx < segs.length && segs[sIdx].e <= ds) sIdx++;
+      for (var i = sIdx; i < segs.length; i++) {
+        var s = segs[i];
+        if (s.s >= de) break;
+        if (s.st === 'NoData') continue;
+        var dur = Math.min(s.e, de) - Math.max(s.s, ds);
+        if (dur > 0) {
+          cov += dur;
+          if (s.st === 'Partial' || s.st === 'Offline') down += dur;
+        }
+      }
+      if (cov >= 60000) daysSeen++;
+      if (down >= 60000) daysDown++;
+    }
+    return { seen: daysSeen, down: daysDown };
+  }
+
   function computeRows() {
     var model = state.model;
     if (!model) { state.rows = []; return; }
@@ -424,16 +537,11 @@
     var rows = [];
     model.ros.forEach(function (ro) {
       var st = windowStats(ro.segs, w.from, w.to);
-      var daily = dailyStats(ro.segs, days);
-      var daysDown = 0, daysSeen = 0;
-      daily.forEach(function (d) {
-        if (d.Online + d.Partial + d.Offline >= 60000) daysSeen++;
-        if (d.Partial + d.Offline >= 60000) daysDown++;
-      });
+      var dc = countDays(ro.segs, days);
       var sk = ro.streak;
       rows.push({
-        ro: ro, info: ro.info, st: st, daily: daily,
-        daysDown: daysDown, daysSeen: daysSeen,
+        ro: ro, info: ro.info, st: st,
+        daysDown: dc.down, daysSeen: dc.seen,
         now: sk.status,
         downFor: isDown(sk.status) ? sk.downFor : (sk.status === 'NoData' && isDown(sk.lastStatus) ? sk.downFor : 0),
         avail: st.covered ? st.Online / st.covered : null,
@@ -527,23 +635,44 @@
     opts = opts || {};
     var span = to - from;
     if (span <= 0) return '';
-    var html = '';
-    segs.forEach(function (s) {
-      if (s.e <= from || s.s >= to) return;
+    var slices = [];
+    for (var i = 0; i < segs.length; i++) {
+      var s = segs[i];
+      if (s.e <= from) continue;
+      if (s.s >= to) break;
       var a = Math.max(s.s, from), b = Math.min(s.e, to);
-      var l = ((a - from) / span) * 100, w = ((b - a) / span) * 100;
-      html += '<i class="oh-seg oh-' + s.st.toLowerCase() + '" style="left:' + l.toFixed(3) + '%;width:' + Math.max(w, 0.15).toFixed(3) + '%" title="' +
-        esc(STATUS_LABEL[s.st] + ': ' + fmtWhen(a) + ' → ' + (state.model && b >= state.model.builtAt - 60000 ? 'now' : fmtWhen(b)) + ' (' + fmtDur(b - a) + ')') + '"></i>';
-    });
+      if (b > a) slices.push([a, b, s.st]);
+    }
+    // Coalesce sub-pixel micro-segments on dense timelines so mobile DOM stays light
+    if (slices.length > 48) {
+      var minSpan = span * 0.004;
+      var merged = [];
+      for (var j = 0; j < slices.length; j++) {
+        var cur = slices[j], prev = merged[merged.length - 1];
+        if (prev && (prev[2] === cur[2] || (cur[1] - cur[0]) < minSpan)) {
+          prev[1] = cur[1];
+        } else {
+          merged.push([cur[0], cur[1], cur[2]]);
+        }
+      }
+      slices = merged;
+    }
+    var html = '';
+    for (var k = 0; k < slices.length; k++) {
+      var sl = slices[k], sa = sl[0], sb = sl[1], sst = sl[2];
+      var l = ((sa - from) / span) * 100, w = ((sb - sa) / span) * 100;
+      html += '<i class="oh-seg oh-' + sst.toLowerCase() + '" style="left:' + l.toFixed(2) + '%;width:' + Math.max(w, 0.2).toFixed(2) + '%" title="' +
+        esc(STATUS_LABEL[sst] + ': ' + fmtWhen(sa) + ' → ' + (state.model && sb >= state.model.builtAt - 60000 ? 'now' : fmtWhen(sb)) + ' (' + fmtDur(sb - sa) + ')') + '"></i>';
+    }
     // day separators / now marker
     if (opts.dayLines) {
       for (var t = addDays(dayStart(from), 1); t < to; t = addDays(t, 1)) {
-        html += '<b class="oh-dayline" style="left:' + (((t - from) / span) * 100).toFixed(3) + '%"></b>';
+        html += '<b class="oh-dayline" style="left:' + (((t - from) / span) * 100).toFixed(2) + '%"></b>';
       }
     }
     if (opts.dayEnd && opts.dayEnd > to) {
       // rest of today (future) shown empty
-      return '<div class="oh-gantt' + (opts.cls ? ' ' + opts.cls : '') + '">' + rescale(html, span, opts.dayEnd - from) + '<b class="oh-now" style="left:' + (span / (opts.dayEnd - from) * 100).toFixed(3) + '%"></b></div>';
+      return '<div class="oh-gantt' + (opts.cls ? ' ' + opts.cls : '') + '">' + rescale(html, span, opts.dayEnd - from) + '<b class="oh-now" style="left:' + (span / (opts.dayEnd - from) * 100).toFixed(2) + '%"></b></div>';
     }
     return '<div class="oh-gantt' + (opts.cls ? ' ' + opts.cls : '') + '">' + html + '</div>';
   }
@@ -572,9 +701,8 @@
     if (state.period === '3d' || state.period === '7d') {
       return ganttBar(r.ro.segs, w.from, w.to, { dayLines: true, dayEnd: addDays(dayStart(w.to), 1) });
     }
-    var days = state.days, daily = r.daily;
-    if (days.length > 120) { days = days.slice(-120); daily = daily.slice(-120); }
-    return dayStrip(daily, days);
+    var days = state.days.length > 120 ? state.days.slice(-120) : state.days;
+    return dayStrip(dailyStats(r.ro.segs, days), days);
   }
 
   function availBar(r) {
@@ -641,28 +769,81 @@
       mode = 'sample';
       var step = w.period.key === 'today' ? H : w.period.key === '3d' ? 3 * H : 6 * H;
       var end = addDays(dayStart(now), 1);
+      var sampleT = [];
       for (var t = w.from; t < end; t += step) {
         var at = Math.min(t + step, now), future = t > now;
-        var c = { label: '', off: 0, part: 0, on: 0, future: future, tip: '' };
-        if (!future) rows.forEach(function (r) { var s = statusAt(r.ro.segs, at - 1); if (s === 'Offline') c.off++; else if (s === 'Partial') c.part++; else if (s === 'Online') c.on++; });
         var d = new Date(t);
-        c.label = w.period.key === 'today' ? (d.getHours() % 3 === 0 ? ((d.getHours() + 11) % 12 + 1) + (d.getHours() >= 12 ? 'p' : 'a') : '')
-          : (d.getHours() === 0 ? fmtDate(t) : '');
-        c.tip = (w.period.key === 'today' ? fmtTime(t) + '–' + fmtTime(t + step) : fmtDate(t) + ' ' + fmtTime(t) + '–' + fmtTime(t + step)) +
-          (future ? ' (not yet)' : ': ' + c.off + ' offline, ' + c.part + ' partial, ' + c.on + ' online');
-        cols.push(c);
+        cols.push({
+          label: w.period.key === 'today' ? (d.getHours() % 3 === 0 ? ((d.getHours() + 11) % 12 + 1) + (d.getHours() >= 12 ? 'p' : 'a') : '')
+            : (d.getHours() === 0 ? fmtDate(t) : ''),
+          off: 0, part: 0, on: 0, future: future, tip: '',
+          baseTip: (w.period.key === 'today' ? fmtTime(t) + '–' + fmtTime(t + step) : fmtDate(t) + ' ' + fmtTime(t) + '–' + fmtTime(t + step))
+        });
+        sampleT.push(future ? -1 : at - 1);
+      }
+      // Single forward scan per RO instead of O(cols * log(segs)) binary searches
+      for (var ri = 0; ri < rows.length; ri++) {
+        var segs = rows[ri].ro.segs, sLen = segs.length, sIdx = 0;
+        for (var ci = 0; ci < sampleT.length; ci++) {
+          var targetT = sampleT[ci];
+          if (targetT < 0) continue;
+          while (sIdx < sLen && segs[sIdx].e <= targetT) sIdx++;
+          if (sIdx < sLen && segs[sIdx].s <= targetT) {
+            var st = segs[sIdx].st;
+            if (st === 'Offline') cols[ci].off++;
+            else if (st === 'Partial') cols[ci].part++;
+            else if (st === 'Online') cols[ci].on++;
+          }
+        }
+      }
+      for (var cIdx = 0; cIdx < cols.length; cIdx++) {
+        var cc = cols[cIdx];
+        cc.tip = cc.baseTip + (cc.future ? ' (not yet)' : ': ' + cc.off + ' offline, ' + cc.part + ' partial, ' + cc.on + ' online');
       }
     } else {
       mode = 'daily';
       var days = state.days.length > 120 ? state.days.slice(-120) : state.days;
-      var offset = state.days.length - days.length;
-      days.forEach(function (ds, i) {
-        var c = { off: 0, part: 0, on: 0 };
-        rows.forEach(function (r) { var k = dayClass(r.daily[i + offset]); if (k === 'off') c.off++; else if (k === 'part' || k === 'brief') c.part++; else if (k === 'on') c.on++; });
-        c.label = (days.length <= 31 ? (i % 5 === 0) : (new Date(ds).getDate() === 1)) ? fmtDate(ds) : '';
-        c.tip = fmtDateY(ds) + ': ' + c.off + ' mostly offline, ' + c.part + ' with downtime, ' + c.on + ' fully online';
-        cols.push(c);
-      });
+      var dn = days.length;
+      var dayEnds = new Array(dn), offA = new Int32Array(dn), partA = new Int32Array(dn), onA = new Int32Array(dn);
+      for (var di = 0; di < dn; di++) dayEnds[di] = addDays(days[di], 1);
+      // Zero-allocation per-day count directly from segments
+      for (var rj = 0; rj < rows.length; rj++) {
+        var rSegs = rows[rj].ro.segs;
+        var idx = 0;
+        var dOn = new Float64Array(dn), dPart = new Float64Array(dn), dOff = new Float64Array(dn);
+        for (var si = 0; si < rSegs.length; si++) {
+          var seg = rSegs[si];
+          if (seg.st === 'NoData') continue;
+          while (idx < dn - 1 && dayEnds[idx] <= seg.s) idx++;
+          for (var k = idx; k < dn; k++) {
+            var ds = days[k], de = dayEnds[k];
+            if (ds >= seg.e) break;
+            var a = seg.s > ds ? seg.s : ds, b = seg.e < de ? seg.e : de;
+            if (b > a) {
+              var dur = b - a;
+              if (seg.st === 'Online') dOn[k] += dur;
+              else if (seg.st === 'Partial') dPart[k] += dur;
+              else if (seg.st === 'Offline') dOff[k] += dur;
+            }
+          }
+        }
+        for (var k2 = 0; k2 < dn; k2++) {
+          var cov = dOn[k2] + dPart[k2] + dOff[k2];
+          if (cov < 60000) continue;
+          var down = dPart[k2] + dOff[k2];
+          if (down < 60000) onA[k2]++;
+          else if (dOff[k2] / cov >= 0.5) offA[k2]++;
+          else partA[k2]++;
+        }
+      }
+      for (var dIdx = 0; dIdx < dn; dIdx++) {
+        var dStart = days[dIdx];
+        cols.push({
+          off: offA[dIdx], part: partA[dIdx], on: onA[dIdx],
+          label: (dn <= 31 ? (dIdx % 5 === 0) : (new Date(dStart).getDate() === 1)) ? fmtDate(dStart) : '',
+          tip: fmtDateY(dStart) + ': ' + offA[dIdx] + ' mostly offline, ' + partA[dIdx] + ' with downtime, ' + onA[dIdx] + ' fully online'
+        });
+      }
     }
     var max = 1;
     cols.forEach(function (c) { max = Math.max(max, c.off + c.part); });
@@ -716,9 +897,10 @@
         '</tr>';
     }).join('');
     var more = $('oh-more');
+    var step = pageSize();
     if (list.length > state.shown) {
       more.hidden = false;
-      more.textContent = 'Show ' + Math.min(PAGE, list.length - state.shown) + ' more (' + (list.length - state.shown) + ' remaining)';
+      more.textContent = 'Show ' + Math.min(step, list.length - state.shown) + ' more (' + (list.length - state.shown) + ' remaining)';
     } else more.hidden = true;
   }
 
@@ -763,7 +945,7 @@
     });
     syncBasisButtons();
   }
-  function rerenderList() { state.shown = PAGE; applyFilters(); renderTable(); renderMeta(); }
+  function rerenderList() { state.shown = pageSize(); applyFilters(); renderTable(); renderMeta(); }
 
   /* ----------------------------------------------------------------- detail */
   function openDetail(roid) {
@@ -901,18 +1083,15 @@
     if (loading) loading.hidden = false;
     state.building = (async function () {
       try {
-        if (force || state.dirty) {
-          state.models = {};
+        await nextTick();
+        if (force || state.dirty || !state.model) {
+          state.model = await buildModel(state.basis);
           state.dirty = false;
+        } else if (state.model.basis !== state.basis) {
+          rebuildModelForBasis(state.model, state.basis);
         }
-        var targetBasis = state.basis;
-        if (!state.models[targetBasis]) {
-          state.models[targetBasis] = await buildModel(targetBasis);
-        }
-        if (state.models[state.basis]) {
-          state.model = state.models[state.basis];
-          renderAll();
-        }
+        await nextTick();
+        if (state.model) renderAll();
       } catch (e) {
         console.error('[OutletHistory]', e);
         if (window.showToast) showToast('Outlet History could not be built: ' + e.message, 'error');
@@ -925,13 +1104,13 @@
   }
   function setBasis(b) {
     if (b !== 'equipment' && b !== 'twoslot') return;
-    if (b === state.basis && state.models[b]) return;
+    if (b === state.basis && state.model && state.model.basis === b && !state.dirty) return;
     state.basis = b;
-    state.shown = PAGE;
+    state.shown = pageSize();
     savePrefs();
     syncBasisButtons();
-    if (state.models[b] && !state.dirty) {
-      state.model = state.models[b];
+    if (state.model && !state.dirty && !state.building) {
+      rebuildModelForBasis(state.model, b);
       renderAll();
       return Promise.resolve();
     }
@@ -943,12 +1122,16 @@
   var dataTimer = null;
   window.onOutletHistoryDataUpdated = function () {
     state.dirty = true;
-    if (!isOpen()) return;
+    if (!isOpen()) {
+      // Free heavy model memory while Outlet History is hidden
+      state.model = null;
+      return;
+    }
     clearTimeout(dataTimer);
     // the sync saves its history reading right after the screens refresh — wait for it
     dataTimer = setTimeout(function () { if (window.DB && DB.invalidate) DB.invalidate(); refresh(true); }, 1500);
   };
-  window.renderOutletHistory = function () { return refresh(true); };
+  window.renderOutletHistory = function () { return refresh(false); };
   window.OutletHistory = { refresh: refresh, open: openDetail, statusOf: statusOf, setBasis: setBasis, buildSegments: buildSegments, streakOf: streakOf, windowStats: windowStats };
 
   function init() {
@@ -969,7 +1152,7 @@
       var b = e.target.closest('button[data-period]');
       if (!b || b.dataset.period === state.period) return;
       state.period = b.dataset.period;
-      state.shown = PAGE;
+      state.shown = pageSize();
       savePrefs();
       renderAll();
     });
@@ -1013,7 +1196,7 @@
       var tr = e.target.closest('tr[data-roid]');
       if (tr) openDetail(tr.dataset.roid);
     });
-    $('oh-more').addEventListener('click', function () { state.shown += PAGE; renderTable(); });
+    $('oh-more').addEventListener('click', function () { state.shown += pageSize(); renderTable(); });
     $('oh-export').addEventListener('click', exportCSV);
     $('oh-refresh').addEventListener('click', function () { if (window.DB && DB.invalidate) DB.invalidate(); refresh(true); });
     $('oh-reset').addEventListener('click', function () {

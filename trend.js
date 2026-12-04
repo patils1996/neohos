@@ -51,10 +51,21 @@ const DB = {
   },
 
   // In-memory copy of the history list: several menus read it, so read IndexedDB once
-  // and reuse it until something is saved or deleted.
+  // and reuse briefly, then auto-release on idle so mobile browsers don't run out of RAM.
   _cache: null,
   _cachePromise: null,
-  invalidate() { this._cache = null; this._cachePromise = null; },
+  _cacheTimer: null,
+  _metaCache: null,
+  invalidate() {
+    this._cache = null;
+    this._cachePromise = null;
+    this._metaCache = null;
+    if (this._cacheTimer) { clearTimeout(this._cacheTimer); this._cacheTimer = null; }
+  },
+  _scheduleEvict() {
+    if (this._cacheTimer) clearTimeout(this._cacheTimer);
+    this._cacheTimer = setTimeout(() => { this._cache = null; this._cacheTimer = null; }, 45000);
+  },
 
   saveRecord(record) {
     this.invalidate();
@@ -68,11 +79,113 @@ const DB = {
     });
   },
 
+  getRecord(id) {
+    if (this._cache) {
+      const hit = this._cache.find(r => r && r.id === id);
+      if (hit && (!hit.fileBlob || hit.fileBlob instanceof Blob)) return Promise.resolve(hit);
+    }
+    return new Promise((resolve, reject) => {
+      if (!this.db) return resolve(null);
+      const tx = this.db.transaction('history', 'readonly');
+      const req = tx.objectStore('history').get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  },
+
+  getAllIds() {
+    if (this._cache) return Promise.resolve(this._cache.map(r => r.id));
+    if (this._metaCache) return Promise.resolve(this._metaCache.map(r => r.id));
+    return new Promise((resolve, reject) => {
+      if (!this.db) return resolve([]);
+      const tx = this.db.transaction('history', 'readonly');
+      const store = tx.objectStore('history');
+      if (store.getAllKeys) {
+        const req = store.getAllKeys();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      } else {
+        const ids = [];
+        const req = store.openKeyCursor();
+        req.onsuccess = e => {
+          const c = e.target.result;
+          if (c) { ids.push(c.key); c.continue(); } else resolve(ids);
+        };
+        req.onerror = () => reject(req.error);
+      }
+    });
+  },
+
+  getAllMeta() {
+    if (this._metaCache) return Promise.resolve(this._metaCache.slice());
+    if (this._cache) {
+      const meta = this._cache.map(r => ({
+        id: r.id, timestamp: r.timestamp, date: r.date, time: r.time,
+        filename: r.filename, metrics: r.metrics, dataAt: r.dataAt || null,
+        cloud: !!r.cloud, src: r.src || ''
+      }));
+      this._metaCache = meta;
+      return Promise.resolve(meta.slice());
+    }
+    return new Promise((resolve, reject) => {
+      if (!this.db) return resolve([]);
+      const tx = this.db.transaction('history', 'readonly');
+      const index = tx.objectStore('history').index('timestamp');
+      const req = index.openCursor(null, 'prev');
+      const list = [];
+      req.onsuccess = e => {
+        const cursor = e.target.result;
+        if (cursor) {
+          const v = cursor.value;
+          if (v) {
+            list.push({
+              id: v.id, timestamp: v.timestamp, date: v.date, time: v.time,
+              filename: v.filename, metrics: v.metrics, dataAt: v.dataAt || null,
+              cloud: !!v.cloud, src: v.src || ''
+            });
+          }
+          cursor.continue();
+        } else {
+          this._metaCache = list;
+          resolve(list.slice());
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
+
+  forEachRecord(fn) {
+    if (this._cache) {
+      for (let i = 0; i < this._cache.length; i++) fn(this._cache[i]);
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      if (!this.db) return resolve();
+      const tx = this.db.transaction('history', 'readonly');
+      const index = tx.objectStore('history').index('timestamp');
+      const req = index.openCursor(null, 'prev');
+      req.onsuccess = e => {
+        const cursor = e.target.result;
+        if (cursor) {
+          fn(cursor.value);
+          cursor.continue();
+        } else {
+          resolve();
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
+
   getAllRecords() {
-    if (this._cache) return Promise.resolve(this._cache.slice());
+    if (this._cache) { this._scheduleEvict(); return Promise.resolve(this._cache.slice()); }
     if (this._cachePromise) return this._cachePromise.then(list => list.slice());
-    const p = this._readAll().then(list => { this._cache = list; this._cachePromise = null; return list; },
-      err => { this._cachePromise = null; throw err; });
+    const p = this._readAll().then(list => {
+      this._cache = list;
+      this._cachePromise = null;
+      this._scheduleEvict();
+      return list;
+    }, err => { this._cachePromise = null; throw err; });
     this._cachePromise = p;
     return p.then(list => list.slice());
   },
@@ -100,7 +213,12 @@ const DB = {
       req.onsuccess = (e) => {
         const cursor = e.target.result;
         if (cursor) {
-          list.push(cursor.value);
+          const v = cursor.value;
+          // Strip multi-MB spreadsheet Blobs from RAM cache (downloadHistoricalFile reads single record via store.get)
+          if (v && v.fileBlob && typeof v.fileBlob.size === 'number') {
+            v.fileBlob = { size: v.fileBlob.size, type: v.fileBlob.type || '' };
+          }
+          list.push(v);
           cursor.continue();
         } else {
           resolve(list);
@@ -587,12 +705,13 @@ async function loadUploadHistory() {
     await DB.open();
   }
   
-  let records = await DB.getAllRecords();
+  const scoped = !!(window.GlobalScope && GlobalScope.active());
+  let records = scoped ? await DB.getAllRecords() : await DB.getAllMeta();
   
   // Seed if empty
   if (records.length === 0) {
     await seedMockHistory();
-    records = await DB.getAllRecords();
+    records = scoped ? await DB.getAllRecords() : await DB.getAllMeta();
   }
   
   records = scopeTrendRecords(records);
@@ -627,7 +746,8 @@ window.setTrendDatePreset = async function(preset) {
     return;
   }
   
-  let records = await DB.getAllRecords();
+  const scoped = !!(window.GlobalScope && GlobalScope.active());
+  let records = scoped ? await DB.getAllRecords() : await DB.getAllMeta();
   records = scopeTrendRecords(records);
   const dates = records.map(r => r.date).filter(Boolean).sort();
   
@@ -721,7 +841,8 @@ function formatDateShort(dateStr) {
 window.renderHistoryAndCharts = async function(recordsList) {
   let records = recordsList;
   if (!records) {
-    records = await DB.getAllRecords();
+    const scoped = !!(window.GlobalScope && GlobalScope.active());
+    records = scoped ? await DB.getAllRecords() : await DB.getAllMeta();
   }
   records = scopeTrendRecords(records);
   

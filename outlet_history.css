@@ -66,7 +66,7 @@
 .oh-col-stack { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; background: #eef2f7; border-radius: 3px 3px 0 0; overflow: hidden; }
 .oh-col-stack i { display: block; width: 100%; }
 .oh-col span { font-size: 0.62rem; color: var(--text-muted, #6B7891); height: 14px; line-height: 14px; white-space: nowrap; overflow: visible; text-align: left; }
-.oh-col.oh-future .oh-col-stack { background: repeating-linear-gradient(45deg, #f3f5f9, #f3f5f9 3px, #e9edf3 3px, #e9edf3 6px); }
+.oh-col.oh-future .oh-col-stack { background: #f1f5f9; border: 1px dashed #cbd5e1; }
 .oh-col:hover .oh-col-stack { outline: 2px solid var(--oh-navy); outline-offset: -1px; }
 
 /* Table */
@@ -121,18 +121,18 @@
 .oh-open:hover { background: var(--oh-navy); color: #fff; border-color: var(--oh-navy); }
 
 /* Continuous timeline (gantt) */
-.oh-gantt { position: relative; height: 16px; border-radius: 4px; background: var(--oh-nd); overflow: hidden; }
+.oh-gantt { position: relative; height: 16px; border-radius: 4px; background: var(--oh-nd); overflow: hidden; contain: layout style; }
 .oh-seg { position: absolute; top: 0; bottom: 0; display: block; }
 .oh-seg.oh-online { background: var(--oh-on); }
 .oh-seg.oh-partial { background: var(--oh-part); }
 .oh-seg.oh-offline { background: var(--oh-off); }
-.oh-seg.oh-nodata { background: repeating-linear-gradient(45deg, #d5dbe5, #d5dbe5 3px, #e6eaf0 3px, #e6eaf0 6px); }
+.oh-seg.oh-nodata { background: #e2e7ef; }
 .oh-seg:hover { filter: brightness(1.12); outline: 1px solid rgba(15, 30, 54, .45); z-index: 2; }
 .oh-dayline { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255, 255, 255, .95); z-index: 3; pointer-events: none; }
 .oh-now { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--oh-navy); z-index: 4; pointer-events: none; }
 
 /* Day blocks */
-.oh-days { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 2px; height: 16px; }
+.oh-days { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 2px; height: 16px; contain: layout style; }
 .oh-days.oh-days-dense { gap: 1px; }
 .oh-day { display: block; border-radius: 2px; min-width: 0; }
 .oh-d-on { background: var(--oh-on); }

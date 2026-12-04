@@ -137,10 +137,14 @@ window.addEventListener('DOMContentLoaded', async () => {
   const restoreLatestFromHistory = async () => {
     try {
       if (!DB.db) await DB.open();
-      const records = await DB.getAllRecords();
-      if (records && records.length > 0) {
-        const sorted = [...records].sort((a, b) => b.timestamp - a.timestamp);
-        const latest = sorted[0];
+      let latest = DB.getLatestRecord ? await DB.getLatestRecord() : null;
+      if (!latest || !Array.isArray(latest.rawData) || !latest.rawData.length) {
+        const records = await DB.getAllRecords();
+        if (records && records.length > 0) {
+          latest = [...records].sort((a, b) => b.timestamp - a.timestamp)[0];
+        }
+      }
+      if (latest) {
         console.log("Restoring latest uploaded data from IndexedDB:", latest.filename);
         
         // Stored rawData is already parsed row objects — load it directly (re-parsing crashes)
@@ -519,32 +523,29 @@ function recalculateAndRefresh() {
     }
     
     processCalculations(rawDataRows);
-    updateDashboardKPIs();
-    updateOverviewCharts();
-    renderSalesAreaTable();
-    renderEOTable();
-    renderSOTable();
-    renderVendorTable();
-    
-    // Update filter select dropdown values
-    populateFilters();
-    filterROExplorer();
-    
-    // Day Monitoring header filters
-    populateDayMonitoringHeaderFilters();
-    
+    if (typeof computeTerritorySummary === 'function') computeTerritorySummary();
+
+    const activePanel = document.querySelector('.tab-panel.active');
+    const activeTabId = activePanel ? activePanel.id : 'tab-overview';
+
+    // Defer heavy DOM/chart rendering for hidden tabs until the user opens them
+    window.__dirtyTabs = {
+      'tab-overview': true,
+      'tab-sales-area': true,
+      'tab-eo-summary': true,
+      'tab-so-summary': true,
+      'tab-vendor-summary': true,
+      'tab-ro-explorer': true,
+      'tab-day-monitoring': true,
+      'tab-outlets-status': true,
+      'tab-new-logic': true,
+      'tab-territory-performance': true
+    };
+    window.ensureTabRendered(activeTabId);
+
     // Notify comparison engine if present
     if (typeof window.onDashboardDataUpdated === 'function') {
       window.onDashboardDataUpdated();
-    }
-    
-    // Notify New Logic Dashboard
-    // Notify Outlets Status (2 Slot Partial & Offline Sites)
-    if (typeof window.populateOutletsStatusFilters === 'function') {
-      window.populateOutletsStatusFilters();
-    }
-    if (typeof window.renderOutletsStatusTable === 'function') {
-      window.renderOutletsStatusTable();
     }
 
     // Notify Outlet History (continuous status timeline)
@@ -552,17 +553,42 @@ function recalculateAndRefresh() {
       window.onOutletHistoryDataUpdated();
     }
 
-    if (typeof window.renderNewLogicDashboard === 'function') {
-      window.renderNewLogicDashboard();
-    }
-
-    if (typeof window.renderTerritoryPerformance === 'function') {
-      window.renderTerritoryPerformance();
-    }
     if (window.DataFreshness) window.DataFreshness.render();
-    if (typeof window.renderDashboardExtraCharts === 'function') window.renderDashboardExtraCharts();
   }
 }
+
+window.ensureTabRendered = function(tabId, fromNav) {
+  if (!window.__dirtyTabs || !window.__dirtyTabs[tabId]) return;
+  window.__dirtyTabs[tabId] = false;
+  if (tabId === 'tab-overview') {
+    updateDashboardKPIs();
+    updateOverviewCharts();
+    if (typeof window.renderDashboardExtraCharts === 'function') window.renderDashboardExtraCharts();
+  } else if (tabId === 'tab-sales-area') {
+    renderSalesAreaTable();
+  } else if (tabId === 'tab-eo-summary') {
+    renderEOTable();
+  } else if (tabId === 'tab-so-summary') {
+    renderSOTable();
+  } else if (tabId === 'tab-vendor-summary') {
+    renderVendorTable();
+  } else if (!fromNav) {
+    if (tabId === 'tab-ro-explorer') {
+      populateFilters();
+      filterROExplorer();
+    } else if (tabId === 'tab-day-monitoring') {
+      populateDayMonitoringHeaderFilters();
+      if (typeof window.renderDayMonitoringTable === 'function') window.renderDayMonitoringTable();
+    } else if (tabId === 'tab-outlets-status') {
+      if (typeof window.populateOutletsStatusFilters === 'function') window.populateOutletsStatusFilters();
+      if (typeof window.renderOutletsStatusTable === 'function') window.renderOutletsStatusTable();
+    } else if (tabId === 'tab-new-logic') {
+      if (typeof window.renderNewLogicDashboard === 'function') window.renderNewLogicDashboard();
+    } else if (tabId === 'tab-territory-performance') {
+      if (typeof window.renderTerritoryPerformance === 'function') window.renderTerritoryPerformance();
+    }
+  }
+};
 
 // File Processing
 window.handleUploadedFile = function(file) {
@@ -3721,11 +3747,11 @@ window.renderMonitoringComparison = async function() {
     await DB.open();
   }
   
-  let records = await DB.getAllRecords();
+  let records = DB.getAllMeta ? await DB.getAllMeta() : await DB.getAllRecords();
   if (records.length === 0) {
     if (typeof seedMockHistory === 'function') {
       await seedMockHistory();
-      records = await DB.getAllRecords();
+      records = DB.getAllMeta ? await DB.getAllMeta() : await DB.getAllRecords();
     }
   }
   
@@ -3827,9 +3853,10 @@ window.renderMonitoringComparison = async function() {
     monMstSelect.value = currentVal;
   }
   
-  // Get active baseline record
+  // Get active baseline record (read full record only for the selected baseline)
   const baselineId = parseInt(selectEl.value);
-  const baselineRecord = records.find(r => r.id === baselineId);
+  let baselineRecord = DB.getRecord ? await DB.getRecord(baselineId) : null;
+  if (!baselineRecord) baselineRecord = records.find(r => r.id === baselineId);
   if (!baselineRecord) {
     tbody.innerHTML = `<tr><td colspan="11" style="text-align: center; padding: 2rem;">Selected baseline record could not be found.</td></tr>`;
     return;
@@ -4258,7 +4285,8 @@ async function importHistoryArchive(aoa) {
   const rows = WorkbookReader.aoaToObjects(aoa);
   if (!rows.length) return 0;
   if (!DB.db) await DB.open();
-  const existing = new Set((await DB.getAllRecords()).map(r => r.id));
+  const existingIds = DB.getAllIds ? await DB.getAllIds() : (await DB.getAllRecords()).map(r => r.id);
+  const existing = new Set(existingIds);
   let added = 0;
   for (const row of rows) {
     const idVal = parseInt(row.ID || row.id || row.Timestamp || row.timestamp);
