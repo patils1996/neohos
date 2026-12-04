@@ -547,6 +547,11 @@ function recalculateAndRefresh() {
       window.renderOutletsStatusTable();
     }
 
+    // Notify Outlet History (continuous status timeline)
+    if (typeof window.onOutletHistoryDataUpdated === 'function') {
+      window.onOutletHistoryDataUpdated();
+    }
+
     if (typeof window.renderNewLogicDashboard === 'function') {
       window.renderNewLogicDashboard();
     }
@@ -4393,14 +4398,18 @@ async function processSheetWorkbook(arrayBuffer, fp, ctx) {
     const compactRaw = (window.rawDataRows || []).map(r => ({
       roid: r.roid, outlet_name: r.outlet_name, sales_area: r.sales_area, territory: r.territory, vendor: r.vendor,
       onb_mpd: r.onb_mpd, onl_mpd: r.onl_mpd, onb_tnk: r.onb_tnk, onl_tnk: r.onl_tnk,
-      status: r.status, ro_online_status: r.ro_online_status
+      status: r.status, ro_online_status: r.ro_online_status, auto_rsp: r.auto_rsp
     }));
     await DB.saveRecord({
       id: now.getTime(), timestamp: now.getTime(), date: dateStr, time: timeStr,
       filename: "Google_Sheet_Live_Sync.xlsx",
       metrics: Object.assign({}, window.overallMetrics),
-      rawData: compactRaw, dataFp: dataFp
+      rawData: compactRaw, dataFp: dataFp,
+      // sheet's own "last updated" time — Outlet History places the reading there
+      dataAt: (window.DataFreshness && DataFreshness.get().dataAt) || null
     });
+    // share this reading with every user (Google Drive history)
+    if (window.CloudSync) window.CloudSync.pushRecord({ timestamp: now.getTime(), dataAt: (window.DataFreshness && DataFreshness.get().dataAt) || null, rawData: compactRaw }, 'sync');
   }
   const trendOpen = document.getElementById('tab-performance-trend')?.classList.contains('active');
   if (trendOpen && typeof loadUploadHistory === 'function') await loadUploadHistory();

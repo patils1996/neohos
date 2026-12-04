@@ -43,11 +43,17 @@ function doGet(e) {
       return json_({success: true, folderId: folderId, files: result});
     }
 
+    // ---- Shared data v2 (same data for every user) ----
+    if (action === 'remarks') return json_(apiGetRemarks_(e.parameter.since));
+    if (action === 'historyIndex') return json_(apiHistoryIndex_(e.parameter.since));
+    if (action === 'historyDays') return historyDaysOutput_(e.parameter.dates, e.parameter.gz === '1');
+    if (action === 'ping') return json_({success:true, serverTime:new Date().toISOString(), version:2});
+
     if (action !== 'get') return json_({success:false, message:'Unsupported GET action'});
 
-    const date = (e.parameter && e.parameter.date) || today_();
-    const territory = (e.parameter && e.parameter.territory) || 'Belgaum';
-    return json_({success:true, rows:getRows_(date, territory)});
+    // Older dashboard versions: answer with the shared current remarks of every RO,
+    // so they show the same data as everyone else.
+    return json_({success:true, rows:legacyRemarkRows_()});
   } catch (err) {
     return json_({success:false, message:String(err.message || err)});
   }
@@ -58,18 +64,30 @@ function doPost(e) {
     const params = e && e.parameter ? e.parameter : {};
     validateKey_(params.apiKey);
 
-    const payload = JSON.parse(params.payload || '{}');
+    let payload = JSON.parse(params.payload || '{}');
+    if (payload.gz) payload = JSON.parse(Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(payload.gz), 'application/x-gzip')).getDataAsString());
     const action = payload.action || params.action || 'saveRows';
 
+    // ---- Shared data v2 ----
+    if (action === 'saveRemarks') return json_(apiSaveRemarks_(payload));
+    if (action === 'saveStatus') {
+      upsertStatusRows_(Array.isArray(payload.rows) ? payload.rows : []);
+      return json_({success:true});
+    }
+    if (action === 'pushHistory') return json_(apiPushHistory_(payload));
+
     if (action === 'saveRows') {
+      // Older dashboard versions. Remark fields are only taken when the edit is
+      // newer than what is stored, so an old browser's background re-upload can
+      // no longer overwrite somebody else's newer remark.
       const rows = Array.isArray(payload.rows) ? payload.rows : [];
-      upsertRows_(rows);
+      legacySaveRows_(rows);
       return json_({success:true, saved:rows.length});
     }
 
     if (action === 'saveDaily') {
       const rows = Array.isArray(payload.rows) ? payload.rows : [];
-      upsertRows_(rows);
+      upsertStatusRows_(rows);
       const date = payload.date || today_();
       const territory = payload.territory || 'Belgaum';
       const file = createDailySnapshot_(date, territory);
@@ -126,16 +144,16 @@ function setupSheets_(ss) {
   const headers = [
     'Date','ROID','Outlet Name','Sales Area','Vendor','Status','IOT/WFCC',
     'Uptime','Offline MPD','Offline Tank','Responsibility','Remark',
-    'Updated By','Updated At','Territory','Target Date'
+    'Updated By','Updated At','Territory','Target Date','BROMA No','Complaint Date'
   ];
   if (sheet.getLastRow() === 0) {
     sheet.appendRow(headers);
     sheet.setFrozenRows(1);
   } else {
     const firstRow = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-    if (firstRow.indexOf('Target Date') === -1) {
-      sheet.getRange(1, firstRow.length + 1).setValue('Target Date');
-    }
+    ['Target Date', 'BROMA No', 'Complaint Date'].forEach(function (h, k) {
+      if (firstRow.indexOf(h) === -1) sheet.getRange(1, 16 + k).setValue(h);
+    });
   }
 
   let snapshots = ss.getSheetByName(CONFIG.SNAPSHOT_SHEET);
@@ -160,7 +178,7 @@ function getRows_(date, territory) {
     headers.forEach((h, j) => obj[h] = values[i][j]);
     const rowDate = normalizeDate_(obj['Date']);
     const rowTerritory = String(obj['Territory'] || '');
-    if (rowDate === date && (!territory || rowTerritory === territory)) {
+    if (rowDate === date && (!territory || territory === '*' || rowTerritory === territory)) {
       rows.push({
         date: rowDate,
         roid: String(obj['ROID'] || ''),
@@ -177,9 +195,22 @@ function getRows_(date, territory) {
         targetDate: String(obj['Target Date'] || ''),
         updatedBy: String(obj['Updated By'] || ''),
         updatedAt: obj['Updated At'] instanceof Date ? obj['Updated At'].toISOString() : String(obj['Updated At'] || ''),
-        territory: rowTerritory
+        territory: rowTerritory,
+        bromaNo: String(obj['BROMA No'] || ''),
+        complaintDate: normalizeDate_(obj['Complaint Date'] || '')
       });
     }
+  }
+  // Today's rows always carry the current shared remarks (one source of truth).
+  if (date === today_()) {
+    const state = readRemarks_().map;
+    rows.forEach(r => {
+      const st = state[r.roid];
+      if (!st) return;
+      r.responsibility = st.responsibility; r.remark = st.remark; r.targetDate = st.targetDate;
+      r.bromaNo = st.bromaNo; r.complaintDate = st.complaintDate;
+      r.updatedBy = st.updatedBy || r.updatedBy; r.updatedAt = st.updatedAt || r.updatedAt;
+    });
   }
   return rows;
 }
@@ -243,7 +274,7 @@ function createDailySnapshot_(date, territory) {
   const headers = [
     'Date','ROID','Outlet Name','Sales Area','Vendor','Status','IOT/WFCC',
     'Uptime %','Offline MPD','Offline Tank','Responsibility','Remark',
-    'Target Date','Updated By','Updated At','Territory'
+    'Target Date','BROMA No','Complaint Date','Updated By','Updated At','Territory'
   ];
 
   const lines = [headers.map(csv_).join(',')];
@@ -252,7 +283,7 @@ function createDailySnapshot_(date, territory) {
       r.date, r.roid, r.outletName, r.salesArea, r.vendor, r.status, r.iot,
       (Number(r.uptime || 0) * 100).toFixed(2) + '%',
       r.offlineMpd, r.offlineTank, r.responsibility, r.remark,
-      r.targetDate || '',
+      r.targetDate || '', r.bromaNo || '', r.complaintDate || '',
       r.updatedBy, r.updatedAt, r.territory
     ].map(csv_).join(','));
   });
@@ -354,6 +385,7 @@ function automaticDailyBackup() {
     const date = today_();
     const ss = getSpreadsheet_();
     setupSheets_(ss);
+    freezeRemarksIntoDay_(date); // DayMonitoring keeps a correct per-day archive
     const sheet = ss.getSheetByName(CONFIG.DATA_SHEET);
     const values = sheet.getDataRange().getValues();
 
@@ -379,6 +411,7 @@ function automaticDailyBackup() {
     names.forEach(function(territory) {
       createDailySnapshot_(date, territory);
     });
+    try { writeHistoryDayCsv_(date); } catch (err) { Logger.log('History CSV not written: ' + err); }
   } finally {
     lock.releaseLock();
   }
@@ -401,6 +434,7 @@ function setupBackend() {
   Logger.log('Drive folder: ' + getOrCreateFolder_(CONFIG.DRIVE_FOLDER).getUrl());
   installDailyBackupTrigger_();
   Logger.log('Automatic daily backup trigger installed for approximately 11:55 PM.');
+  setupSharedDataV2();
 }
 
 /* =====================================================================
@@ -685,3 +719,711 @@ function testWhatsAppAlert() {
   const msg = waBuild_({ kind: 'OFFLINE', roid: '116218', outletName: 'TEST OUTLET', currStatus: 'Offline', prevStatus: 'Fully Online', helpdesk: 'the Pine Labs automation helpdesk' });
   Logger.log(JSON.stringify(waSendOne_(cfg, to, msg)));
 }
+
+
+/* =====================================================================
+ * SHARED DATA v2 — one copy of the truth for every user
+ * ---------------------------------------------------------------------
+ * 1. Remarks (Day Monitoring + Outlets Status)
+ *    Sheet "Remarks" holds ONE row per RO with its current Responsibility,
+ *    Complaint Remark, Target Date, BROMA No and Complaint Date. Edits are
+ *    merged field by field, so two people editing different fields of the
+ *    same RO never overwrite each other. Every change is written to
+ *    "RemarksLog" (who, when, old value, new value).
+ *
+ * 2. Uptime history (Performance Trend, Outlet History, Comparison)
+ *    Every change of the uptime sheet is stored in Google Drive, folder
+ *    "BPCL Uptime History", one JSON file per day, listed in the
+ *    "HistoryIndex" sheet. Readings come from
+ *      - a timer in this script that reads the uptime Google Sheet every
+ *        10 minutes (works even when nobody has the dashboard open), and
+ *      - every dashboard that syncs or uploads data (duplicates are dropped).
+ *    A readable CSV of each day is also written at night.
+ *
+ * Setup: run setupSharedDataV2() once (setupBackend() also runs it),
+ * then Deploy > Manage deployments > Edit > New version.
+ * ===================================================================== */
+
+const SHARED = {
+  TZ: 'Asia/Kolkata',
+  REMARKS_SHEET: 'Remarks',
+  REMARKS_LOG_SHEET: 'RemarksLog',
+  HISTORY_INDEX_SHEET: 'HistoryIndex',
+  HISTORY_FOLDER: 'BPCL Uptime History',
+  // The uptime Google Sheet the dashboard reads (same ID as in app.js)
+  UPTIME_SHEET_ID: '14KDPhrCgKmZzLKNzSdS6YtPIeXdDtlXPbbPWMVxFA5I',
+  // An edit that waited offline longer than this is not applied over a newer change by someone else
+  STALE_EDIT_MS: 10 * 60 * 1000,
+  MAX_DAYS_PER_CALL_BYTES: 6 * 1024 * 1024,
+  DUP_WINDOW_MS: 30 * 60 * 1000
+};
+const REMARK_FIELDS = ['responsibility', 'remark', 'targetDate', 'bromaNo', 'complaintDate'];
+const REMARK_HEADERS = ['ROID', 'Territory', 'Outlet Name', 'Sales Area', 'Vendor',
+  'Responsibility', 'Remark', 'Target Date', 'BROMA No', 'Complaint Date',
+  'Updated By', 'Updated At', 'Field Times'];
+const RC = { roid: 0, territory: 1, outletName: 2, salesArea: 3, vendor: 4, responsibility: 5, remark: 6,
+  targetDate: 7, bromaNo: 8, complaintDate: 9, updatedBy: 10, updatedAt: 11, fieldTimes: 12 };
+
+/** Run once from the editor (setupBackend() runs it too). */
+function setupSharedDataV2() {
+  const ss = getSpreadsheet_();
+  setupSheets_(ss);
+  remarksSheets_();
+  migrateRemarksFromDayMonitoring_();
+  histIndexSheet_();
+  histFolder_();
+  installHistoryTrigger_();
+  Logger.log('Remarks sheet: ' + ss.getUrl());
+  Logger.log('History folder: ' + histFolder_().getUrl());
+  try {
+    const r = recordUptimeHistory();
+    Logger.log('First history reading: ' + JSON.stringify(r));
+  } catch (e) {
+    Logger.log('Could not read the uptime sheet yet (' + e + '). Dashboards will still send their readings.');
+  }
+}
+
+function cleanId_(v) { return String(v == null ? '' : v).trim().replace(/\.0+$/, ''); }
+function cleanText_(v, max) { return String(v == null ? '' : v).replace(/\r\n?/g, '\n').trim().substring(0, max || 1000); }
+function cleanDateText_(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, SHARED.TZ, 'yyyy-MM-dd');
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return '';
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+  m = s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/);
+  if (m) return m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+  return s.substring(0, 20);
+}
+function fieldValue_(f, v) {
+  if (f === 'targetDate' || f === 'complaintDate') return cleanDateText_(v);
+  if (f === 'remark') return cleanText_(v, 2000);
+  return cleanText_(v, 200);
+}
+
+/* ------------------------------------------------------------- cache helpers */
+function cachePutBig_(key, str, seconds) {
+  const cache = CacheService.getScriptCache();
+  const size = 90000, parts = Math.ceil(str.length / size) || 1, obj = {};
+  for (let i = 0; i < parts; i++) obj[key + '_' + i] = str.substring(i * size, (i + 1) * size);
+  obj[key + '_n'] = String(parts);
+  try { cache.putAll(obj, seconds || 21600); } catch (e) { /* too big for cache: fine */ }
+}
+function cacheGetBig_(key) {
+  const cache = CacheService.getScriptCache();
+  const n = Number(cache.get(key + '_n') || 0);
+  if (!n) return null;
+  const keys = [];
+  for (let i = 0; i < n; i++) keys.push(key + '_' + i);
+  const got = cache.getAll(keys);
+  let out = '';
+  for (let i = 0; i < n; i++) { if (got[keys[i]] == null) return null; out += got[keys[i]]; }
+  return out;
+}
+function cacheDrop_(key) {
+  const cache = CacheService.getScriptCache();
+  const n = Number(cache.get(key + '_n') || 0);
+  const keys = [key + '_n'];
+  for (let i = 0; i < n; i++) keys.push(key + '_' + i);
+  cache.removeAll(keys);
+}
+function propGet_(k) { return PropertiesService.getScriptProperties().getProperty(k) || ''; }
+function propSet_(k, v) { PropertiesService.getScriptProperties().setProperty(k, String(v)); }
+
+/* ================================================================= REMARKS */
+function remarksSheets_() {
+  const ss = getSpreadsheet_();
+  let sh = ss.getSheetByName(SHARED.REMARKS_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(SHARED.REMARKS_SHEET);
+    sh.getRange(1, 1, 1, REMARK_HEADERS.length).setValues([REMARK_HEADERS]);
+    sh.setFrozenRows(1);
+    // plain text, so Sheets never turns RO codes or dates into numbers
+    sh.getRange(1, 1, sh.getMaxRows(), REMARK_HEADERS.length).setNumberFormat('@');
+  }
+  let log = ss.getSheetByName(SHARED.REMARKS_LOG_SHEET);
+  if (!log) {
+    log = ss.insertSheet(SHARED.REMARKS_LOG_SHEET);
+    log.appendRow(['Time', 'ROID', 'Field', 'Old Value', 'New Value', 'Changed By', 'Source']);
+    log.setFrozenRows(1);
+    log.getRange(1, 1, log.getMaxRows(), 7).setNumberFormat('@');
+  }
+  return { sheet: sh, log: log };
+}
+
+function rowToRemark_(r) {
+  let ft = {};
+  try { ft = JSON.parse(r[RC.fieldTimes] || '{}') || {}; } catch (e) { ft = {}; }
+  return {
+    roid: cleanId_(r[RC.roid]),
+    territory: String(r[RC.territory] || ''),
+    outletName: String(r[RC.outletName] || ''),
+    salesArea: String(r[RC.salesArea] || ''),
+    vendor: String(r[RC.vendor] || ''),
+    responsibility: String(r[RC.responsibility] || ''),
+    remark: String(r[RC.remark] || ''),
+    targetDate: cleanDateText_(r[RC.targetDate]),
+    bromaNo: String(r[RC.bromaNo] || ''),
+    complaintDate: cleanDateText_(r[RC.complaintDate]),
+    updatedBy: String(r[RC.updatedBy] || ''),
+    updatedAt: r[RC.updatedAt] instanceof Date ? r[RC.updatedAt].toISOString() : String(r[RC.updatedAt] || ''),
+    fieldTimes: ft
+  };
+}
+function remarkToRow_(o) {
+  return [o.roid, o.territory || '', o.outletName || '', o.salesArea || '', o.vendor || '',
+    o.responsibility || '', o.remark || '', o.targetDate || '', o.bromaNo || '', o.complaintDate || '',
+    o.updatedBy || '', o.updatedAt || '', JSON.stringify(o.fieldTimes || {})];
+}
+
+function readRemarks_() {
+  const sh = remarksSheets_().sheet;
+  const last = sh.getLastRow();
+  const map = {}, order = [];
+  if (last >= 2) {
+    const values = sh.getRange(2, 1, last - 1, REMARK_HEADERS.length).getValues();
+    values.forEach(function (r) {
+      const o = rowToRemark_(r);
+      if (!o.roid) return;
+      if (!map[o.roid]) order.push(o.roid);
+      map[o.roid] = o;
+    });
+  }
+  return { sheet: sh, map: map, order: order };
+}
+
+function remarksVersion_() { return propGet_('REMARKS_VERSION') || '0'; }
+
+function remarksPayload_() {
+  const ver = remarksVersion_();
+  const cached = cacheGetBig_('remarks_v' + ver);
+  if (cached) return cached;
+  const st = readRemarks_();
+  const rows = st.order.map(function (id) { return st.map[id]; });
+  const str = JSON.stringify({ success: true, version: ver, serverTime: new Date().toISOString(), rows: rows });
+  cachePutBig_('remarks_v' + ver, str);
+  return str;
+}
+
+function apiGetRemarks_(since) {
+  const ver = remarksVersion_();
+  if (since && String(since) === ver) return { success: true, unchanged: true, version: ver, serverTime: new Date().toISOString() };
+  return JSON.parse(remarksPayload_());
+}
+
+/**
+ * payload.edits = [{ id, roid, fields:{remark:'..', ...}, editedAt, baseAt:{remark:'<server time seen>'}, user, meta:{...}, source }]
+ */
+function apiSaveRemarks_(payload) {
+  const edits = Array.isArray(payload.edits) ? payload.edits : [];
+  if (!edits.length) return { success: true, version: remarksVersion_(), rows: [], applied: [] };
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const st = readRemarks_();
+    const now = new Date(), nowIso = now.toISOString();
+    const changed = {}, applied = [], conflicts = [], logRows = [];
+    edits.forEach(function (ed) {
+      const roid = cleanId_(ed.roid);
+      if (!roid || !ed.fields) return;
+      let o = st.map[roid];
+      if (!o) {
+        o = { roid: roid, territory: '', outletName: '', salesArea: '', vendor: '', responsibility: '', remark: '',
+          targetDate: '', bromaNo: '', complaintDate: '', updatedBy: '', updatedAt: '', fieldTimes: {} };
+        st.map[roid] = o; st.order.push(roid);
+      }
+      const meta = ed.meta || {};
+      ['territory', 'outletName', 'salesArea', 'vendor'].forEach(function (k) { if (meta[k]) o[k] = cleanText_(meta[k], 200); });
+      const editedAt = Date.parse(ed.editedAt || '') || now.getTime();
+      const stale = now.getTime() - editedAt > SHARED.STALE_EDIT_MS;
+      const user = cleanText_(ed.user || 'Unknown User', 80);
+      let touched = false;
+      Object.keys(ed.fields).forEach(function (f) {
+        if (REMARK_FIELDS.indexOf(f) === -1) return;
+        const val = fieldValue_(f, ed.fields[f]);
+        if (val === o[f]) return;
+        const seen = ed.baseAt && ed.baseAt[f] != null ? String(ed.baseAt[f]) : null;
+        const cur = o.fieldTimes[f] || '';
+        if (stale && seen !== null && cur && cur > seen) {
+          conflicts.push({ roid: roid, field: f, kept: o[f], keptBy: o.updatedBy, rejected: val });
+          return;
+        }
+        logRows.push([nowIso, roid, f, o[f], val, user, cleanText_(ed.source || 'dashboard', 40)]);
+        o[f] = val;
+        o.fieldTimes[f] = nowIso;
+        touched = true;
+      });
+      if (touched) { o.updatedBy = user; o.updatedAt = nowIso; changed[roid] = true; }
+      applied.push(ed.id || roid);
+    });
+
+    const ids = Object.keys(changed);
+    if (ids.length) {
+      const all = st.order.map(function (id) { return remarkToRow_(st.map[id]); });
+      st.sheet.getRange(2, 1, all.length, REMARK_HEADERS.length).setNumberFormat('@').setValues(all);
+      if (logRows.length) {
+        const log = remarksSheets_().log;
+        log.getRange(log.getLastRow() + 1, 1, logRows.length, 7).setNumberFormat('@').setValues(logRows);
+      }
+      propSet_('REMARKS_VERSION', String(now.getTime()));
+    }
+    return {
+      success: true,
+      version: remarksVersion_(),
+      serverTime: nowIso,
+      applied: applied,
+      conflicts: conflicts,
+      rows: edits.map(function (ed) { return st.map[cleanId_(ed.roid)]; }).filter(Boolean)
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Older dashboards: remark fields count only when the row is newer than the stored one. */
+function legacySaveRows_(rows) {
+  if (!rows.length) return;
+  const st = readRemarks_();
+  const edits = [];
+  rows.forEach(function (r) {
+    const roid = cleanId_(r.roid);
+    if (!roid) return;
+    const cur = st.map[roid];
+    const t = Date.parse(r.updatedAt || '') || 0;
+    const curT = cur ? (Date.parse(cur.updatedAt || '') || 0) : 0;
+    if (!cur || t > curT + 1000) {
+      const fields = { responsibility: r.responsibility, remark: r.remark, targetDate: r.targetDate };
+      if (r.bromaNo != null && r.bromaNo !== '') fields.bromaNo = r.bromaNo;
+      edits.push({ roid: roid, fields: fields, editedAt: new Date().toISOString(), user: r.updatedBy, source: 'old dashboard',
+        meta: { territory: r.territory, outletName: r.outletName, salesArea: r.salesArea, vendor: r.vendor } });
+    }
+  });
+  if (edits.length) apiSaveRemarks_({ edits: edits });
+  upsertStatusRows_(rows);
+}
+
+/** Older dashboards read rows in this shape. */
+function legacyRemarkRows_() {
+  const st = readRemarks_();
+  const date = today_();
+  return st.order.map(function (id) {
+    const o = st.map[id];
+    return { date: date, roid: o.roid, outletName: o.outletName, salesArea: o.salesArea, vendor: o.vendor,
+      responsibility: o.responsibility, remark: o.remark, targetDate: o.targetDate, bromaNo: o.bromaNo,
+      complaintDate: o.complaintDate, updatedBy: o.updatedBy, updatedAt: o.updatedAt, territory: o.territory };
+  });
+}
+
+/** Today's status rows for the daily archive; remark columns always come from the shared Remarks sheet. */
+function upsertStatusRows_(rows) {
+  if (!rows.length) return;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const ss = getSpreadsheet_();
+    setupSheets_(ss);
+    const sheet = ss.getSheetByName(CONFIG.DATA_SHEET);
+    const data = sheet.getDataRange().getValues();
+    const state = readRemarks_().map;
+    const date = today_();
+    const existing = {};
+    for (let i = 1; i < data.length; i++) {
+      if (normalizeDate_(data[i][0]) === date) existing[cleanId_(data[i][1])] = i + 1;
+    }
+    const appends = [];
+    rows.forEach(function (r) {
+      const roid = cleanId_(r.roid);
+      if (!roid) return;
+      const s = state[roid] || {};
+      const values = [date, roid, String(r.outletName || ''), String(r.salesArea || ''), String(r.vendor || ''),
+        String(r.status || ''), String(r.iot || ''), Number(r.uptime || 0), Number(r.offlineMpd || 0), Number(r.offlineTank || 0),
+        s.responsibility || '', s.remark || '', s.updatedBy || '', s.updatedAt ? new Date(s.updatedAt) : new Date(),
+        String(r.territory || s.territory || 'Belgaum'), s.targetDate || '', s.bromaNo || '', s.complaintDate || ''];
+      const rowNo = existing[roid];
+      if (rowNo) sheet.getRange(rowNo, 1, 1, values.length).setValues([values]);
+      else appends.push(values);
+    });
+    if (appends.length) sheet.getRange(sheet.getLastRow() + 1, 1, appends.length, appends[0].length).setValues(appends);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function freezeRemarksIntoDay_(date) {
+  const ss = getSpreadsheet_();
+  const sheet = ss.getSheetByName(CONFIG.DATA_SHEET);
+  const data = sheet.getDataRange().getValues();
+  const state = readRemarks_().map;
+  let n = 0;
+  for (let i = 1; i < data.length; i++) {
+    if (normalizeDate_(data[i][0]) !== date) continue;
+    const s = state[cleanId_(data[i][1])];
+    if (!s) continue;
+    sheet.getRange(i + 1, 11, 1, 2).setValues([[s.responsibility, s.remark]]);
+    sheet.getRange(i + 1, 16, 1, 3).setValues([[s.targetDate, s.bromaNo, s.complaintDate]]);
+    n++;
+  }
+  return n;
+}
+
+/** One-time: start the Remarks sheet from the latest DayMonitoring entry of every RO. */
+function migrateRemarksFromDayMonitoring_() {
+  if (propGet_('REMARKS_MIGRATED') === '1') return;
+  const st = readRemarks_();
+  if (st.order.length) { propSet_('REMARKS_MIGRATED', '1'); return; }
+  const ss = getSpreadsheet_();
+  const sheet = ss.getSheetByName(CONFIG.DATA_SHEET);
+  const values = sheet ? sheet.getDataRange().getValues() : [];
+  const best = {};
+  for (let i = 1; i < values.length; i++) {
+    const r = values[i];
+    const roid = cleanId_(r[1]);
+    if (!roid || !(r[10] || r[11] || r[15])) continue;
+    const t = r[13] instanceof Date ? r[13].getTime() : (Date.parse(r[13]) || 0);
+    if (!best[roid] || t >= best[roid].t) best[roid] = { t: t, r: r };
+  }
+  const rows = Object.keys(best).map(function (roid) {
+    const r = best[roid].r;
+    const iso = best[roid].t ? new Date(best[roid].t).toISOString() : new Date().toISOString();
+    return remarkToRow_({ roid: roid, territory: String(r[14] || ''), outletName: String(r[2] || ''), salesArea: String(r[3] || ''),
+      vendor: String(r[4] || ''), responsibility: String(r[10] || ''), remark: String(r[11] || ''), targetDate: cleanDateText_(r[15]),
+      bromaNo: String(r[16] || ''), complaintDate: cleanDateText_(r[17] || r[0]), updatedBy: String(r[12] || ''), updatedAt: iso,
+      fieldTimes: { responsibility: iso, remark: iso, targetDate: iso } });
+  });
+  if (rows.length) {
+    st.sheet.getRange(2, 1, rows.length, REMARK_HEADERS.length).setNumberFormat('@').setValues(rows);
+    propSet_('REMARKS_VERSION', String(Date.now()));
+  }
+  propSet_('REMARKS_MIGRATED', '1');
+  Logger.log('Remarks started from DayMonitoring: ' + rows.length + ' outlets');
+}
+
+/* =========================================================== UPTIME HISTORY
+ * Day file JSON:
+ *   { v:1, date:'yyyy-MM-dd',
+ *     meta: { roid: [outletName, salesArea, vendor, territory] },
+ *     readings: [ { t, fp, src, f:[rows] } | { t, fp, src, d:[changed rows], x:[removed roids] } ] }
+ * Row: [roid, onbMpd, onlMpd, onbTank, onlTank, colV ('F'|'P'|'O'|''), autoRsp (1|0)]
+ * A reading with "f" holds every RO; "d"/"x" are changes from the reading
+ * stored just before it in the file.
+ * ========================================================================= */
+function histFolder_() {
+  const id = propGet_('HIST_FOLDER_ID');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { /* recreate */ } }
+  const parent = getOrCreateFolder_(CONFIG.DRIVE_FOLDER);
+  const it = parent.getFoldersByName(SHARED.HISTORY_FOLDER);
+  const folder = it.hasNext() ? it.next() : parent.createFolder(SHARED.HISTORY_FOLDER);
+  propSet_('HIST_FOLDER_ID', folder.getId());
+  return folder;
+}
+function histIndexSheet_() {
+  const ss = getSpreadsheet_();
+  let sh = ss.getSheetByName(SHARED.HISTORY_INDEX_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(SHARED.HISTORY_INDEX_SHEET);
+    sh.appendRow(['Date', 'File ID', 'Readings', 'Bytes', 'Updated At (ms)', 'First Reading', 'Last Reading', 'Last Fingerprint']);
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1, sh.getMaxRows(), 8).setNumberFormat('@');
+  }
+  return sh;
+}
+function histVersion_() { return propGet_('HIST_VERSION') || '0'; }
+
+function readHistIndex_() {
+  const sh = histIndexSheet_();
+  const last = sh.getLastRow();
+  const map = {};
+  if (last >= 2) {
+    sh.getRange(2, 1, last - 1, 8).getValues().forEach(function (r, i) {
+      const date = cleanDateText_(r[0]);
+      if (!date) return;
+      map[date] = { row: i + 2, fileId: String(r[1]), n: Number(r[2]) || 0, bytes: Number(r[3]) || 0,
+        upd: Number(r[4]) || 0, firstT: Number(r[5]) || 0, lastT: Number(r[6]) || 0, lastFp: String(r[7] || '') };
+    });
+  }
+  return { sheet: sh, map: map };
+}
+
+function apiHistoryIndex_(since) {
+  const ver = histVersion_();
+  if (since && String(since) === ver) return { success: true, unchanged: true, version: ver };
+  const idx = readHistIndex_();
+  const days = Object.keys(idx.map).sort().map(function (d) { const x = idx.map[d]; return [d, x.n, x.upd, x.bytes, x.firstT, x.lastT]; });
+  return { success: true, version: ver, days: days, serverTime: new Date().toISOString() };
+}
+
+function historyDaysOutput_(datesParam, gz) {
+  const idx = readHistIndex_().map;
+  const dates = String(datesParam || '').split(',').map(function (d) { return d.trim(); }).filter(Boolean);
+  const out = {}, more = [];
+  let total = 0;
+  dates.forEach(function (d) {
+    const x = idx[d];
+    if (!x) return;
+    if (total > SHARED.MAX_DAYS_PER_CALL_BYTES) { more.push(d); return; }
+    try {
+      const txt = DriveApp.getFileById(x.fileId).getBlob().getDataAsString();
+      out[d] = { upd: x.upd, json: txt };
+      total += txt.length;
+    } catch (e) { out[d] = { error: String(e) }; }
+  });
+  const body = JSON.stringify({ days: out, more: more });
+  if (gz) {
+    const b = Utilities.gzip(Utilities.newBlob(body, 'application/json'));
+    return json_({ success: true, gz: Utilities.base64Encode(b.getBytes()), more: more });
+  }
+  return ContentService.createTextOutput(JSON.stringify({ success: true, days: out, more: more })).setMimeType(ContentService.MimeType.JSON);
+}
+
+function histFp_(rows) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, JSON.stringify(rows), Utilities.Charset.UTF_8);
+  return Utilities.base64Encode(bytes).substring(0, 16);
+}
+function normHistRow_(r) {
+  const n = function (v) { v = Number(v); return isFinite(v) ? Math.round(v * 1000) / 1000 : 0; };
+  const c = String(r[5] || '').toUpperCase().charAt(0);
+  return [cleanId_(r[0]), n(r[1]), n(r[2]), n(r[3]), n(r[4]), (c === 'F' || c === 'P' || c === 'O') ? c : '', r[6] ? 1 : 0];
+}
+function dayOf_(t) { return Utilities.formatDate(new Date(t), SHARED.TZ, 'yyyy-MM-dd'); }
+
+function loadDayFile_(entry, date) {
+  if (entry && entry.fileId) {
+    try { return { file: DriveApp.getFileById(entry.fileId), data: JSON.parse(DriveApp.getFileById(entry.fileId).getBlob().getDataAsString()) }; }
+    catch (e) { /* start again */ }
+  }
+  return { file: null, data: { v: 1, date: date, meta: {}, readings: [] } };
+}
+/** state (roid -> row) after applying the file's readings in stored order */
+function replayDay_(data) {
+  let state = {};
+  (data.readings || []).forEach(function (rd) {
+    if (rd.f) { state = {}; rd.f.forEach(function (r) { state[r[0]] = r; }); }
+    else {
+      (rd.d || []).forEach(function (r) { state[r[0]] = r; });
+      (rd.x || []).forEach(function (id) { delete state[id]; });
+    }
+  });
+  return state;
+}
+
+/**
+ * readings: [{ t, rows:[...], meta:{roid:[name,area,vendor,territory]}, src }]
+ * Returns { stored, duplicates }.
+ */
+function addReadings_(readings) {
+  const byDay = {};
+  readings.forEach(function (rd) {
+    const t = Number(rd.t);
+    if (!t || !Array.isArray(rd.rows) || !rd.rows.length) return;
+    if (t > Date.now() + 10 * 60000) return; // clock far ahead
+    const rows = rd.rows.map(normHistRow_).filter(function (r) { return r[0]; });
+    rows.sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; });
+    (byDay[dayOf_(t)] = byDay[dayOf_(t)] || []).push({ t: t, rows: rows, fp: histFp_(rows), meta: rd.meta || {}, src: String(rd.src || 'dashboard').substring(0, 20) });
+  });
+  const dates = Object.keys(byDay).sort();
+  if (!dates.length) return { stored: 0, duplicates: 0 };
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60000);
+  let stored = 0, dups = 0;
+  try {
+    const idx = readHistIndex_();
+    dates.forEach(function (date) {
+      const entry = idx.map[date];
+      const loaded = loadDayFile_(entry, date);
+      const data = loaded.data;
+      let changed = false;
+      const list = byDay[date].sort(function (a, b) { return a.t - b.t; });
+      list.forEach(function (rd) {
+        // the reading just before this time (this day, else the previous stored day)
+        let prevFp = null, prevT = -1;
+        data.readings.forEach(function (x) { if (x.t <= rd.t && x.t > prevT) { prevT = x.t; prevFp = x.fp; } });
+        if (prevFp === null) {
+          const prevDays = Object.keys(idx.map).filter(function (d) { return d < date; }).sort();
+          if (prevDays.length) { const pd = idx.map[prevDays[prevDays.length - 1]]; prevFp = pd.lastFp; prevT = pd.lastT || -1; }
+        }
+        // Same reading sent by several dashboards / the timer around the same time → keep one.
+        // An unchanged reading later in the day is kept: it confirms the status still held (tiny, stored as "no changes").
+        if (data.readings.some(function (x) { return x.t === rd.t; }) || (prevFp === rd.fp && rd.t - prevT < SHARED.DUP_WINDOW_MS)) { dups++; return; }
+        // names / sales area / vendor / territory
+        Object.keys(rd.meta).forEach(function (id) {
+          const m = rd.meta[id];
+          if (Array.isArray(m)) data.meta[cleanId_(id)] = m.slice(0, 4).map(function (v) { return cleanText_(v, 120); });
+        });
+        const lastStored = data.readings[data.readings.length - 1];
+        let entryOut;
+        if (lastStored && rd.t > lastStored.t) {
+          const prev = replayDay_(data);
+          const d = [], x = [], seen = {};
+          rd.rows.forEach(function (r) {
+            seen[r[0]] = 1;
+            const p = prev[r[0]];
+            if (!p || JSON.stringify(p) !== JSON.stringify(r)) d.push(r);
+          });
+          Object.keys(prev).forEach(function (id) { if (!seen[id]) x.push(id); });
+          entryOut = (d.length + x.length) > rd.rows.length * 0.6
+            ? { t: rd.t, fp: rd.fp, src: rd.src, f: rd.rows }
+            : { t: rd.t, fp: rd.fp, src: rd.src, d: d, x: x };
+        } else {
+          entryOut = { t: rd.t, fp: rd.fp, src: rd.src, f: rd.rows }; // first or out-of-order reading: store in full
+        }
+        data.readings.push(entryOut);
+        changed = true;
+        stored++;
+      });
+      if (!changed) return;
+      const txt = JSON.stringify(data);
+      let file = loaded.file;
+      if (file) file.setContent(txt);
+      else file = histFolder_().createFile('uptime_history_' + date + '.json', txt, 'application/json');
+      let firstT = Infinity, lastT = 0, lastFp = '';
+      data.readings.forEach(function (x) { if (x.t < firstT) firstT = x.t; if (x.t >= lastT) { lastT = x.t; lastFp = x.fp; } });
+      const rowVals = [[date, file.getId(), String(data.readings.length), String(txt.length), String(Date.now()), String(firstT), String(lastT), lastFp]];
+      if (entry) idx.sheet.getRange(entry.row, 1, 1, 8).setValues(rowVals);
+      else {
+        idx.sheet.appendRow(rowVals[0]);
+        idx.map[date] = { row: idx.sheet.getLastRow(), fileId: file.getId(), n: data.readings.length, lastT: lastT, lastFp: lastFp };
+      }
+      if (entry) { entry.lastT = lastT; entry.lastFp = lastFp; }
+    });
+    if (stored) propSet_('HIST_VERSION', String(Date.now()));
+  } finally {
+    lock.releaseLock();
+  }
+  return { stored: stored, duplicates: dups };
+}
+
+function apiPushHistory_(payload) {
+  const readings = Array.isArray(payload.readings) ? payload.readings : [];
+  const r = addReadings_(readings);
+  return { success: true, stored: r.stored, duplicates: r.duplicates, version: histVersion_() };
+}
+
+/* ------------------------------------- server timer: read the uptime sheet */
+function installHistoryTrigger_() {
+  const handler = 'recordUptimeHistory';
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === handler) ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger(handler).timeBased().everyMinutes(10).create();
+}
+
+/** Runs every 10 minutes: stores a reading when the uptime sheet changed. */
+function recordUptimeHistory() {
+  const ss = SpreadsheetApp.openById(SHARED.UPTIME_SHEET_ID);
+  const stamp = readUptimeStamp_(ss);
+  if (stamp && String(stamp) === propGet_('HIST_LAST_SRC_T')) return { skipped: 'unchanged' };
+  const sh = pickUptimeTab_(ss);
+  if (!sh) throw new Error('Uptime tab not found');
+  const parsed = parseUptimeValues_(sh.getDataRange().getValues());
+  if (!parsed.rows.length) return { skipped: 'no rows' };
+  const t = stamp && stamp <= Date.now() + 5 * 60000 ? stamp : Date.now();
+  const res = addReadings_([{ t: t, rows: parsed.rows, meta: parsed.meta, src: 'server' }]);
+  if (stamp) propSet_('HIST_LAST_SRC_T', String(stamp));
+  return res;
+}
+
+function pickUptimeTab_(ss) {
+  const sheets = ss.getSheets();
+  const skip = /last updated|stock|tank|map|history|mapping/i;
+  const byName = function (re) { return sheets.filter(function (s) { return re.test(s.getName().trim()) && !skip.test(s.getName()); })[0]; };
+  return byName(/^raw data$/i) || byName(/^uptime$/i) || byName(/raw|uptime|automation/i) || sheets.filter(function (s) { return !skip.test(s.getName()); })[0] || null;
+}
+
+function readUptimeStamp_(ss) {
+  const sh = ss.getSheetByName('Last Updated');
+  if (!sh) return 0;
+  const v = sh.getDataRange().getValues();
+  if (v.length < 2) return 0;
+  const head = v[0].map(function (h) { return String(h).toLowerCase(); });
+  const iIso = head.findIndex(function (h) { return /iso/.test(h); });
+  let best = 0, up = 0;
+  for (let r = 1; r < v.length; r++) {
+    const cell = iIso >= 0 ? v[r][iIso] : '';
+    const t = cell instanceof Date ? cell.getTime() : Date.parse(String(cell || ''));
+    if (!t) continue;
+    if (/uptime|raw/i.test(String(v[r][0] || ''))) up = t;
+    if (t > best) best = t;
+  }
+  return up || best;
+}
+
+/** Same column rules as the dashboard (app.js parseAutomationData). */
+function parseUptimeValues_(rows) {
+  let headerRowIdx = -1;
+  for (let i = 0; i < Math.min(10, rows.length); i++) {
+    if (rows[i].some(function (c) { const s = String(c).toLowerCase(); return s.indexOf('roid') !== -1 || s === 'ro id' || s === 'ro_id'; })) { headerRowIdx = i; break; }
+  }
+  if (headerRowIdx === -1) headerRowIdx = 2;
+  const headers = (rows[headerRowIdx] || []).map(function (h) { return h ? String(h).trim().toLowerCase() : ''; });
+  const find = function (fn) { return headers.findIndex(fn); };
+  const roidCol = find(function (h) { return h === 'roid' || h === 'ro id' || h === 'ro_id'; });
+  const nameCol = find(function (h) { return h.indexOf('retail') !== -1 || h.indexOf('ro name') !== -1 || h.indexOf('outlet name') !== -1 || h === 'outlet'; });
+  const vendorCol = find(function (h) { return h.indexOf('vendor') !== -1 || h.indexOf('ra vendo') !== -1; });
+  const areaCol = find(function (h) { return h.indexOf('sales area') !== -1 || h.indexOf('salesarea') !== -1 || h.indexOf('sales_area') !== -1; });
+  const terrCol = find(function (h) { return h === 'territory' || h === 'territory name' || h === 'territory_name'; });
+  let onbM = find(function (h) { return h.indexOf('on-boarded mpd') !== -1 || h.indexOf('onbmpd') !== -1 || h.indexOf('onb_mpd') !== -1 || h === 'onbd mpd'; });
+  let onlM = find(function (h) { return h.indexOf('online mpd') !== -1 || h.indexOf('onlmpd') !== -1 || h.indexOf('onl_mpd') !== -1; });
+  let onbT = find(function (h) { return h.indexOf('on-boarded tank') !== -1 || h.indexOf('onbtnk') !== -1 || h.indexOf('onb_tnk') !== -1 || h === 'onbd tank'; });
+  let onlT = find(function (h) { return h.indexOf('online tank') !== -1 || h.indexOf('onltnk') !== -1 || h.indexOf('onl_tnk') !== -1; });
+  if (onbM === -1) onbM = headers.indexOf('no. of on');
+  if (onlM === -1) onlM = headers.indexOf('no. of onl');
+  if (onbT === -1) { onbT = headers.lastIndexOf('no. of on'); if (onbT === onbM) onbT = -1; }
+  if (onlT === -1) { onlT = headers.lastIndexOf('no. of onl'); if (onlT === onlM) onlT = -1; }
+  const rspCol = find(function (h) { return h.indexOf('auto rsp') !== -1 || h.indexOf('autorsp') !== -1 || h.indexOf('auto_rsp') !== -1; });
+  let roOn = find(function (h) { return h === "ro's online" || h === 'ro online status' || h === "ro's online status" || h === 'ro online' || h === 'ro status'; });
+  if (roOn === -1) roOn = find(function (h) { return h.indexOf('online') !== -1 && (h.indexOf('ro') !== -1) && h.indexOf('%') === -1 && h.indexOf('avg') === -1 && h.indexOf('mpd') === -1 && h.indexOf('tank') === -1; });
+  if (roOn === -1 && headers.length > 21) roOn = 21;
+  if (roidCol === -1) throw new Error("No 'ROID' column in the uptime tab");
+
+  const code = function (v) {
+    const s = String(v == null ? '' : v).trim().toLowerCase();
+    if (!s) return '';
+    if (s.indexOf('part') !== -1) return 'P';
+    if (s.indexOf('off') !== -1) return 'O';
+    if (s.indexOf('on') !== -1) return 'F';
+    return '';
+  };
+  const num = function (row, c) { if (c === -1) return 0; const v = parseFloat(row[c]); return isFinite(v) ? v : 0; };
+  const out = [], meta = {};
+  for (let r = headerRowIdx + 1; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || row.length <= roidCol) continue;
+    const id = parseInt(row[roidCol], 10);
+    if (isNaN(id)) continue;
+    let cv = roOn !== -1 ? code(row[roOn]) : '';
+    if (!cv && row.length > 21) cv = code(row[21]);
+    if (!cv && row.length > 23) cv = code(row[23]);
+    const roid = String(id);
+    out.push([roid, num(row, onbM), num(row, onlM), num(row, onbT), num(row, onlT), cv,
+      rspCol !== -1 && /^yes$/i.test(String(row[rspCol] || '').trim()) ? 1 : 0]);
+    meta[roid] = [nameCol !== -1 ? String(row[nameCol] || '').trim() : '', areaCol !== -1 ? String(row[areaCol] || '').trim() : 'Unmapped',
+      vendorCol !== -1 ? String(row[vendorCol] || '').trim() : '', terrCol !== -1 ? String(row[terrCol] || '').trim() : ''];
+  }
+  return { rows: out, meta: meta };
+}
+
+/** Night job: a readable CSV of the day's history next to the JSON file. */
+function writeHistoryDayCsv_(date) {
+  const entry = readHistIndex_().map[date];
+  if (!entry) return;
+  const data = loadDayFile_(entry, date).data;
+  const lines = [['Date', 'Time', 'ROID', 'Outlet', 'Sales Area', 'Vendor', 'Territory', 'Onboarded MPD', 'Online MPD', 'Onboarded Tank', 'Online Tank', 'RO Status (Column V)', 'Auto RSP', 'Source'].map(csv_).join(',')];
+  let state = {};
+  const label = { F: 'Fully Online', P: 'Partially Online', O: 'Offline' };
+  data.readings.forEach(function (rd) {
+    if (rd.f) { state = {}; rd.f.forEach(function (r) { state[r[0]] = r; }); }
+    else { (rd.d || []).forEach(function (r) { state[r[0]] = r; }); (rd.x || []).forEach(function (id) { delete state[id]; }); }
+    const time = Utilities.formatDate(new Date(rd.t), SHARED.TZ, 'HH:mm');
+    Object.keys(state).forEach(function (id) {
+      const r = state[id], m = data.meta[id] || [];
+      lines.push([date, time, id, m[0] || '', m[1] || '', m[2] || '', m[3] || '', r[1], r[2], r[3], r[4], label[r[5]] || '', r[6] ? 'Yes' : 'No', rd.src].map(csv_).join(','));
+    });
+  });
+  const folder = histFolder_();
+  const name = 'uptime_history_' + date + '.csv';
+  const old = folder.getFilesByName(name);
+  while (old.hasNext()) old.next().setTrashed(true);
+  folder.createFile(name, lines.join('\r\n'), 'text/csv');
+}
+
+/** Manual test from the editor. */
+function testHistoryNow() { Logger.log(JSON.stringify(recordUptimeHistory())); Logger.log(JSON.stringify(apiHistoryIndex_(''))); }

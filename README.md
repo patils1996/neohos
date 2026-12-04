@@ -175,3 +175,27 @@ Keep these tabs in it (names are matched loosely, order does not matter):
 - Unchanged workbooks are skipped by a fingerprint check.
 - New history snapshots no longer store a full copy of the workbook, and identical snapshots are skipped.
 - History records are cached in memory instead of being re-read from the database on every screen.
+
+## 🕒 Outlet History (Monitoring menu)
+
+Continuous status of every outlet, morning to night, with Today / 3 / 7 / 30 / 60 / 90 days / All History views.
+
+* **Down Since / Down For** — when the current continuous Partial/Offline run started and how long it has lasted (e.g. `4d 22h`). `≤` / `≥` means the outlet was already down at the first saved reading.
+* **Timeline** — Today and 3/7 days show a continuous bar (green Online, amber Partial, red Offline, grey No data); 30 days and longer show one block per day.
+* **Click any outlet** for its 7-day morning-to-night bars, summary for every period, day-by-day strip and a log of every status change.
+* **Source** — every Google Sheet sync whose data changed (and every upload, EOD capture and HistoryArchive row) is saved in this browser and used to build the history. A status is carried forward until the next reading (up to 6 h, or 72 h if the readings on both sides agree); longer gaps show as No data. Keep the dashboard open during the day for an unbroken record.
+
+## ☁️ Shared data v2 — same data for every user (Code.gs update)
+
+**Remarks** (Day Monitoring + Outlets Status): the `Remarks` sheet holds one row per RO (Responsibility, Complaint Remark, Target Date, BROMA No, Complaint Date). Edits are merged field by field, queued on the device if there is no network, and every change is logged in `RemarksLog`. Dashboards check for changes every 15 seconds. Remarks stay with the RO until someone changes them (they no longer vanish at midnight).
+
+**History** (Performance Trend, Outlet History, Comparison): every change of the uptime sheet is stored in Google Drive → `BPCL Uptime Backups / BPCL Uptime History` (one JSON per day, plus a readable CSV each night), listed in the `HistoryIndex` sheet. The backend reads the uptime Google Sheet every 10 minutes by itself; dashboards also send their syncs and uploads, and each device uploads the history it already had, once. Every dashboard downloads the same shared history (last 180 days).
+
+### One-time setup
+1. Open the Apps Script project whose `/exec` URL is in `day_monitoring_config.js`, and replace **all** of `Code.gs` with the new file.
+2. Project Settings → Time zone → **(GMT+05:30) India Standard Time**.
+3. Select `setupSharedDataV2` → **Run** → allow access. It creates the Remarks / RemarksLog / HistoryIndex sheets, copies the latest remark of every RO from DayMonitoring, creates the history folder, installs the 10-minute timer and records the first reading.
+4. **Deploy → Manage deployments → ✏️ Edit → Version: New version → Deploy.** (Editing keeps the same URL; "New deployment" would create a new URL.)
+5. Push the dashboard files to GitHub Pages.
+
+The account that owns the script needs access to the uptime Google Sheet for the 10-minute timer; if it can't open it, dashboards still send their readings.

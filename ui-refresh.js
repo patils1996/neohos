@@ -15,6 +15,7 @@
     'tab-monitoring':        { title: 'Status',            accent: 'Monitoring', sub: 'Yesterday 10 PM vs today: drops and improvements' },
     'tab-comparison':        { title: '3-Day',             accent: 'Comparison', sub: 'Separate dealer-side downtime from equipment faults' },
     'tab-outlets-status':    { title: 'Outlets',           accent: 'Status',    sub: '2-slot partial and offline sites with responsibility tracking' },
+    'tab-outlet-history':    { title: 'Outlet',            accent: 'History',   sub: 'Continuous status morning to night, downtime since and history over 3 to 90 days' },
     'tab-sales-area':        { title: 'Sales Area',        accent: 'Summary',   sub: 'Outlet and equipment uptime by sales area' },
     'tab-vendor-summary':    { title: 'Vendor',            accent: 'Summary',   sub: 'Outlet and equipment uptime by automation vendor' },
     'tab-eo-summary':        { title: 'TE',                accent: 'Summary',   sub: 'Uptime by Territory Engineer' },

@@ -26,6 +26,7 @@
   <link rel="stylesheet" href="filter_drawer.css">
   <link rel="stylesheet" href="data_freshness.css">
   <link rel="stylesheet" href="dashboard_extra_charts.css">
+  <link rel="stylesheet" href="outlet_history.css">
   
   <!-- Favicon & PWA Icons with Official BPCL Automation Logo -->
   <link rel="icon" type="image/x-icon" href="favicon.ico">
@@ -78,6 +79,10 @@
       <div class="menu-item" id="sidebar-outlets-status-btn" data-tab="tab-outlets-status" onclick="switchSidebarTab('tab-outlets-status')">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
         <span>Outlets Status</span>
+      </div>
+      <div class="menu-item" id="sidebar-outlet-history-btn" data-tab="tab-outlet-history" onclick="switchSidebarTab('tab-outlet-history')">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7"></path><polyline points="3 3 3 9 9 9"></polyline><polyline points="12 7 12 12 15.5 14"></polyline></svg>
+        <span>Outlet History</span>
       </div>
 
       <div class="menu-item" id="sidebar-tank-stock-btn" data-tab="tab-tank-stock" onclick="switchSidebarTab('tab-tank-stock')">
@@ -1221,8 +1226,102 @@
           </div>
         </div>
 
+        <!-- TAB: OUTLET HISTORY (continuous status, downtime since, period history) -->
+        <div class="tab-panel" id="tab-outlet-history">
+          <div class="oh-wrap">
+            <div class="table-card oh-top">
+              <div class="oh-toolbar">
+                <div class="oh-periods" id="oh-periods" role="tablist" aria-label="History period">
+                  <button type="button" data-period="today" role="tab">Today</button>
+                  <button type="button" data-period="3d" role="tab">3 Days</button>
+                  <button type="button" data-period="7d" role="tab">7 Days</button>
+                  <button type="button" data-period="30d" role="tab">30 Days</button>
+                  <button type="button" data-period="60d" role="tab">60 Days</button>
+                  <button type="button" data-period="90d" role="tab">90 Days</button>
+                  <button type="button" data-period="all" role="tab">All History</button>
+                </div>
+                <div class="oh-actions">
+                  <span class="oh-loading" id="oh-loading" hidden>Building history…</span>
+                  <button class="btn-secondary" id="oh-refresh" type="button" title="Re-read saved history">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
+                    Refresh
+                  </button>
+                  <button class="btn-primary" id="oh-export" type="button">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+                    Export CSV
+                  </button>
+                </div>
+              </div>
+              <div class="oh-meta" id="oh-meta"></div>
+              <div class="oh-kpis" id="oh-kpis"></div>
+              <div class="oh-chart" id="oh-chart"></div>
+            </div>
+
+            <div class="table-card">
+              <div class="table-card-header">
+                <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+                  <h3>Outlet Status History</h3>
+                  <span class="oh-count" id="oh-count">0 outlets</span>
+                  <span class="oh-hint">Tap any outlet for its full history</span>
+                </div>
+                <div class="search-filter-controls">
+                  <input type="text" class="search-input" id="oh-search" placeholder="Search ROID, name, TE, MST...">
+                  <select class="filter-select" id="oh-f-show" aria-label="Show">
+                    <option value="downtime">Had downtime in period</option>
+                    <option value="down">Down now</option>
+                    <option value="recovered">Recovered (down earlier, online now)</option>
+                    <option value="clean">No downtime in period</option>
+                    <option value="all">All outlets</option>
+                  </select>
+                  <select class="filter-select" id="oh-f-now" aria-label="Status now">
+                    <option value="">All Status Now</option>
+                    <option value="Offline">Offline</option>
+                    <option value="Partial">Partial</option>
+                    <option value="Online">Online</option>
+                    <option value="NoData">No data</option>
+                  </select>
+                  <select class="filter-select" id="oh-f-downfor" aria-label="Down for">
+                    <option value="">All Down Durations</option>
+                    <option value="lt1">Less than 24 hours</option>
+                    <option value="1to3">1 – 3 days</option>
+                    <option value="3to7">3 – 7 days</option>
+                    <option value="7to30">7 – 30 days</option>
+                    <option value="gt30">More than 30 days</option>
+                    <option value="up">Up now</option>
+                  </select>
+                  <select class="filter-select" id="oh-f-area" aria-label="Sales Area"><option value="">All Sales Areas</option></select>
+                  <select class="filter-select" id="oh-f-vendor" aria-label="Vendor"><option value="">All Vendors</option></select>
+                  <select class="filter-select" id="oh-f-eo" aria-label="TE"><option value="">All TEs</option></select>
+                  <button class="btn-secondary" id="oh-reset" type="button">Reset</button>
+                </div>
+              </div>
+              <div class="table-responsive-container">
+                <table class="data-table oh-table" id="oh-table">
+                  <thead>
+                    <tr>
+                      <th data-sort="roid">RO ID</th>
+                      <th data-sort="name">RO Name / Sales Area</th>
+                      <th data-sort="now">Now</th>
+                      <th data-sort="downSince">Down Since</th>
+                      <th data-sort="downFor" class="sort-desc">Down For</th>
+                      <th data-sort="avail">Online %</th>
+                      <th data-sort="offline" title="Offline hours in period">Offline h</th>
+                      <th data-sort="partial" title="Partial hours in period">Partial h</th>
+                      <th data-sort="incidents" title="Times it went from Online to Partial/Offline">Incid.</th>
+                      <th data-sort="daysDown" title="Days with downtime / days with data">Days Down</th>
+                      <th id="oh-th-timeline" class="oh-th-tl">Timeline</th>
+                    </tr>
+                  </thead>
+                  <tbody id="oh-tbody"></tbody>
+                </table>
+              </div>
+              <div class="oh-more-wrap"><button type="button" class="btn-secondary" id="oh-more" hidden>Show more</button></div>
+            </div>
+          </div>
+        </div>
+
         <!-- TAB 2: SALES AREAS -->
-        
+
     <!-- TAB: RO-WISE TANK STOCK MONITORING (GOOGLE DRIVE SYNC) -->
     <div class="tab-panel" id="tab-tank-stock">
     <header class="topbar ts-hero">
@@ -2198,6 +2297,14 @@
   </div>
   <div id="dem-print-area" aria-hidden="true"></div>
 
+  <!-- Outlet History: per-outlet detail -->
+  <div id="oh-modal" class="oh-modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="oh-modal-title">
+    <div class="oh-modal-card">
+      <button type="button" class="oh-modal-close" id="oh-modal-close" aria-label="Close">&times;</button>
+      <div id="oh-modal-body"></div>
+    </div>
+  </div>
+
   <!-- Toast Notification System -->
   <div id="toast-notification" class="toast">
     <span id="toast-icon">✓</span>
@@ -2267,6 +2374,9 @@
       if (targetTabId === 'tab-outlets-status') {
         if (window.populateOutletsStatusFilters) window.populateOutletsStatusFilters();
         if (window.renderOutletsStatusTable) window.renderOutletsStatusTable();
+      }
+      if (targetTabId === 'tab-outlet-history' && window.renderOutletHistory) {
+        window.renderOutletHistory();
       }
       
       document.body.dataset.tab = targetTabId;
@@ -2475,6 +2585,8 @@
   <script src="comparison.js"></script>
   <script src="new_logic_dashboard.js"></script>
   <script src="outlets_status.js"></script>
+  <script src="outlet_history.js"></script>
+  <script src="cloud_sync.js"></script>
   <script src="whatsapp_config.js"></script>
   <script src="whatsapp_alerts.js"></script>
   <script src="tank_stock.js"></script>

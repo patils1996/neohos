@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bpcl-dashboard-v62';
+const CACHE_NAME = 'bpcl-dashboard-v64';
 const ASSETS = [
   './',
   './index.html',
@@ -35,6 +35,9 @@ const ASSETS = [
   './comparison.js',
   './new_logic_dashboard.js',
   './outlets_status.js',
+  './outlet_history.js',
+  './outlet_history.css',
+  './cloud_sync.js',
   './whatsapp_alerts.js',
   './whatsapp_config.js',
   './day_monitoring_config.js',

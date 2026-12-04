@@ -281,6 +281,8 @@ document.getElementById('btn-confirm-upload-save').addEventListener('click', asy
       };
       
       await DB.saveRecord(record);
+      // share the uploaded file's data with every user (Google Drive history)
+      if (window.CloudSync) window.CloudSync.pushRecord(record, 'upload');
       
       // Archive to local folder
       await archiveFileToLocalFolder(file, dateInput, timeInput);
