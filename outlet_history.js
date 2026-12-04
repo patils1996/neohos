@@ -12,8 +12,10 @@
      3. The data loaded right now (live).
    Demo records seeded by the Trend page are ignored.
 
-   Status = the same 2-slot status as Outlets Status (Column V / ro_online_status,
-   falling back to MPD + ATG telemetry): Online, Partial, Offline.
+   Status = either Equipment (computed from online vs onboarded MPD + ATG counts,
+   matching the main Dashboard / RO Explorer Equipment Status) or 2 Slot Uptime
+   (Column V / ro_online_status, falling back to MPD + ATG 2-slot rules),
+   switchable via the Equipment / 2 Slot Uptime toggle.
 
    Timeline rule: a status holds until the next reading.
      - gap ≤ 6 h                          → previous status carried forward
@@ -40,11 +42,14 @@
     { key: 'all', label: 'All History', days: 0 }
   ];
   var PREF_KEY = 'bpcl_outlet_history_prefs';
+  var BASIS_LABEL = { equipment: 'Equipment', twoslot: '2 Slot Uptime' };
 
   var state = {
     period: 'today',
+    basis: 'equipment', // 'equipment' | 'twoslot'
     sort: { field: 'downFor', asc: false },
     shown: PAGE,
+    models: {},        // cached by basis: { equipment?: ..., twoslot?: ... }
     model: null,       // { ros: Map roid -> {meta, segs, firstT}, firstT, snapshots, sources }
     rows: [],          // computed rows for the current period
     filtered: [],
@@ -54,7 +59,11 @@
   try {
     var p = JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
     if (p.period && PERIODS.some(function (x) { return x.key === p.period; })) state.period = p.period;
+    if (p.basis === 'equipment' || p.basis === 'twoslot') state.basis = p.basis;
   } catch (e) { /* ignore */ }
+  function savePrefs() {
+    try { localStorage.setItem(PREF_KEY, JSON.stringify({ period: state.period, basis: state.basis })); } catch (e) { /* ignore */ }
+  }
 
   var $ = function (id) { return document.getElementById(id); };
   function esc(v) {
@@ -92,8 +101,25 @@
   var isDown = function (st) { return st === 'Partial' || st === 'Offline'; };
 
   /* ------------------------------------------------------------------ status */
-  // Mirrors app.js new_logic_status (the "2 Slot Status" on Outlets Status)
-  function statusOf(r) {
+  // Equipment status: mirrors app.js ro.status (online vs onboarded MPD + ATG units)
+  function equipmentStatus(r) {
+    if (!r) return null;
+    var hasTel = r.onb_mpd !== undefined || r.onb_tnk !== undefined || r.onl_mpd !== undefined || r.onl_tnk !== undefined;
+    if (hasTel) {
+      if (r.status) {
+        var s = norm(r.status);
+        if (s) return s;
+      }
+      var mo = Number(r.onb_mpd) || 0, mp = Number(r.onl_mpd) || 0;
+      var ao = Number(r.onb_tnk) || 0, ap = Number(r.onl_tnk) || 0;
+      var tb = mo + ao, tl = mp + ap;
+      if (tb > 0 && tl > 0) return tl >= tb ? 'Online' : 'Partial';
+      return 'Offline';
+    }
+    return norm(r.status) || norm(r.ro_online_status) || norm(r.new_logic_status);
+  }
+  // 2-Slot status: mirrors app.js new_logic_status (Column V / RO's Online, with 2-slot telemetry fallback)
+  function twoSlotStatus(r) {
     if (!r) return null;
     if (r.new_logic_status) return norm(r.new_logic_status);
     var raw = r.ro_online_status;
@@ -108,6 +134,9 @@
       return 'Online';
     }
     return norm(r.status);
+  }
+  function statusOf(r, basis) {
+    return (basis || state.basis) === 'equipment' ? equipmentStatus(r) : twoSlotStatus(r);
   }
   function norm(v) {
     var s = String(v == null ? '' : v).toLowerCase().trim();
@@ -138,7 +167,8 @@
     return caps && typeof caps === 'object' ? caps : {};
   }
 
-  async function buildModel() {
+  async function buildModel(basis) {
+    basis = basis || state.basis;
     var now = Date.now();
     var records = await loadHistoryRecords();
     var captures = await loadCaptures();
@@ -179,7 +209,7 @@
         var id = cleanId(r.roid);
         if (!id) return;
         if (!universe && window.GlobalScope && !GlobalScope.matchRow(r)) return;
-        add(id, t, statusOf(r));
+        add(id, t, statusOf(r, basis));
         if (!universe && !meta.has(id) && (r.outlet_name || r.sales_area)) meta.set(id, r);
       });
     });
@@ -194,7 +224,7 @@
         var r = snap.records[cc];
         var id = cleanId(cc);
         if (!universe && window.GlobalScope && !GlobalScope.match(r.territory)) return;
-        add(id, t, r.colv || r.eq || null);
+        add(id, t, basis === 'equipment' ? (r.eq || r.colv || null) : (r.colv || r.eq || null));
         if (!universe && !meta.has(id)) meta.set(id, { outlet_name: r.name, sales_area: r.area, vendor: r.vendor, territory: r.territory });
       });
     });
@@ -207,7 +237,7 @@
       // the loaded data is "as of" the sheet's last-updated time (a cached copy may be old)
       liveT = (+fr.dataAt && +fr.dataAt <= now) ? +fr.dataAt : syncedAt;
       if (liveT > now) liveT = now;
-      live.forEach(function (ro) { add(cleanId(ro.roid), liveT, statusOf(ro)); });
+      live.forEach(function (ro) { add(cleanId(ro.roid), liveT, statusOf(ro, basis)); });
     }
 
     var ros = new Map();
@@ -700,12 +730,21 @@
     var cnt = $('oh-count');
     if (cnt) cnt.innerHTML = state.filtered.length + ' of ' + state.rows.length + ' outlets';
     var parts = [];
+    parts.push('basis: <b>' + esc(BASIS_LABEL[state.basis]) + '</b>');
     parts.push('<b>' + m.snapshots + '</b> saved readings' + (m.firstT ? ' since <b>' + esc(fmtDateY(m.firstT)) + '</b>' : ''));
     if (m.liveT) parts.push('live data as of <b>' + esc(fmtWhen(m.liveT)) + '</b>');
     var w = state.window;
     if (m.firstT && w.period.key !== 'all' && m.firstT > w.from + D) parts.push('<span class="oh-warn">history starts ' + esc(fmtDate(m.firstT)) + ', so ' + esc(w.period.label) + ' is partly empty</span>');
     if (window.CloudSync && CloudSync.historyStatus()) parts.push(esc(CloudSync.historyStatus()));
     el.innerHTML = parts.join(' · ') + ' <button type="button" class="oh-linkbtn" id="oh-howto">How is this tracked?</button>';
+  }
+
+  function syncBasisButtons() {
+    document.querySelectorAll('#oh-basis button').forEach(function (b) {
+      var on = b.dataset.basis === state.basis;
+      b.classList.toggle('is-on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
   }
 
   function renderAll() {
@@ -722,6 +761,7 @@
       b.classList.toggle('is-on', on);
       b.setAttribute('aria-selected', on ? 'true' : 'false');
     });
+    syncBasisButtons();
   }
   function rerenderList() { state.shown = PAGE; applyFilters(); renderTable(); renderMeta(); }
 
@@ -735,7 +775,7 @@
 
     var head = '<div class="oh-d-head"><div><span class="oh-d-id">RO ' + esc(i.roid) + '</span><h3 id="oh-modal-title">' + esc(i.name) + '</h3>' +
       '<p>' + [i.area, i.vendor, 'TE: ' + i.eo, 'MST: ' + i.mst, i.tech].filter(function (x) { return x && x.indexOf('Unmapped') === -1; }).map(esc).join(' · ') + '</p></div>' +
-      '<div class="oh-d-now">' + chip(sk.status) + '<div>' +
+      '<div class="oh-d-now">' + chip(sk.status) + '<span class="oh-basis-tag">' + esc(BASIS_LABEL[state.basis]) + '</span><div>' +
       (isDown(sk.status) || (sk.status === 'NoData' && isDown(sk.lastStatus))
         ? '<strong class="oh-t-off">Down for ' + (sk.openStart ? '≥ ' : '') + esc(fmtDur(sk.downFor)) + '</strong><small>since ' + esc(fmtWhen(sk.downSince)) + (sk.openStart ? ' (start of saved history)' : '') + '</small>'
         : sk.status === 'Online' ? '<strong class="oh-t-on">Online for ' + esc(fmtDur(sk.upFor)) + '</strong><small>since ' + esc(fmtWhen(sk.statusSince)) + (sk.lastDownEnd ? ' · last down ' + esc(fmtWhen(sk.lastDownStart)) + ' for ' + esc(fmtDur(sk.lastDownEnd - sk.lastDownStart)) : '') + '</small>'
@@ -813,8 +853,9 @@
     if (!modal || !body) return;
     var m = state.model || { sources: {} };
     body.innerHTML = '<div class="oh-d-head"><div><h3 id="oh-modal-title">How Outlet History is tracked</h3></div></div><div class="oh-d-sec oh-howto">' +
-      '<p>Each time the dashboard syncs the Google Sheet and the outlet data has changed, a reading of every outlet\'s 2-slot status (Online / Partial / Offline) is saved on this device. Excel uploads, 10:00 PM EOD captures and the shared HistoryArchive tab are added too.</p>' +
-      '<ul><li><b>' + (m.sources.sync || 0) + '</b> sync / upload readings, <b>' + (m.sources.capture || 0) + '</b> EOD captures, <b>' + (m.sources.archive || 0) + '</b> archive readings.</li>' +
+      '<p>Each time the dashboard syncs the Google Sheet and the outlet data has changed, a reading of every outlet\'s status (Online / Partial / Offline) is saved on this device. Excel uploads, 10:00 PM EOD captures and the shared HistoryArchive tab are added too.</p>' +
+      '<ul><li><b>Equipment vs 2 Slot Uptime:</b> Switch anytime with the toggle at the top. <b>Equipment</b> derives status from online vs onboarded MPD + ATG unit counts; <b>2 Slot Uptime</b> uses Column V (RO\'s Online) with 2-slot telemetry fallback.</li>' +
+      '<li><b>' + (m.sources.sync || 0) + '</b> sync / upload readings, <b>' + (m.sources.capture || 0) + '</b> EOD captures, <b>' + (m.sources.archive || 0) + '</b> archive readings.</li>' +
       '<li>A status is carried forward until the next reading — up to 6 hours, or up to 72 hours when the readings on both sides agree. Longer gaps show grey as <i>No data</i> and are left out of the percentages.</li>' +
       '<li><b>Down since</b> = start of the current continuous Partial/Offline run (No-data gaps that are down on both sides are bridged). <b>≤ / ≥</b> means the outlet was already down at the first saved reading, so the real figure is at least that long.</li>' +
       '<li><b>Incidents</b> = times an outlet went from Online to Partial/Offline. <b>Days down</b> = days with at least one minute of downtime, out of days with data.</li></ul>' +
@@ -827,12 +868,12 @@
   function exportCSV() {
     var w = state.window;
     if (!w) return;
-    var head = ['RO ID', 'RO Name', 'Sales Area', 'Vendor', 'TE', 'SO', 'MST', 'Status Now', 'Down Since', 'Down For (hours)', 'Down For',
+    var head = ['RO ID', 'RO Name', 'Sales Area', 'Vendor', 'TE', 'SO', 'MST', 'Status Basis', 'Status Now', 'Down Since', 'Down For (hours)', 'Down For',
       'Period', 'Online %', 'Partial Hours', 'Offline Hours', 'Downtime Hours', 'Incidents', 'Days Down', 'Days With Data', 'Last Down Ended'];
     var lines = [head];
     state.filtered.forEach(function (r) {
       var i = r.info, sk = r.ro.streak;
-      lines.push([i.roid, i.name, i.area, i.vendor, i.eo, i.so, i.mst, STATUS_LABEL[r.now],
+      lines.push([i.roid, i.name, i.area, i.vendor, i.eo, i.so, i.mst, BASIS_LABEL[state.basis], STATUS_LABEL[r.now],
         sk.downSince && (isDown(sk.status) || isDown(sk.lastStatus)) ? (sk.openStart ? '<= ' : '') + fmtDateY(sk.downSince) + ' ' + fmtTime(sk.downSince) : '',
         r.downFor ? (r.downFor / H).toFixed(1) : '0', r.downFor ? fmtDur(r.downFor) : '',
         w.period.label, r.avail == null ? '' : (r.avail * 100).toFixed(1),
@@ -846,7 +887,7 @@
     var a = document.createElement('a');
     var d = new Date();
     a.href = URL.createObjectURL(blob);
-    a.download = 'Outlet_History_' + w.period.label.replace(/\s+/g, '_') + '_' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '.csv';
+    a.download = 'Outlet_History_' + (state.basis === 'equipment' ? 'Equipment_' : '2Slot_') + w.period.label.replace(/\s+/g, '_') + '_' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '.csv';
     document.body.appendChild(a);
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
@@ -860,11 +901,18 @@
     if (loading) loading.hidden = false;
     state.building = (async function () {
       try {
-        if (force || state.dirty || !state.model) {
-          state.model = await buildModel();
+        if (force || state.dirty) {
+          state.models = {};
           state.dirty = false;
         }
-        renderAll();
+        var targetBasis = state.basis;
+        if (!state.models[targetBasis]) {
+          state.models[targetBasis] = await buildModel(targetBasis);
+        }
+        if (state.models[state.basis]) {
+          state.model = state.models[state.basis];
+          renderAll();
+        }
       } catch (e) {
         console.error('[OutletHistory]', e);
         if (window.showToast) showToast('Outlet History could not be built: ' + e.message, 'error');
@@ -874,6 +922,21 @@
       }
     })();
     return state.building;
+  }
+  function setBasis(b) {
+    if (b !== 'equipment' && b !== 'twoslot') return;
+    if (b === state.basis && state.models[b]) return;
+    state.basis = b;
+    state.shown = PAGE;
+    savePrefs();
+    syncBasisButtons();
+    if (state.models[b] && !state.dirty) {
+      state.model = state.models[b];
+      renderAll();
+      return Promise.resolve();
+    }
+    if (state.building) return state.building.then(function () { return refresh(false); });
+    return refresh(false);
   }
   function isOpen() { var p = $('tab-outlet-history'); return !!(p && p.classList.contains('active')); }
 
@@ -886,7 +949,7 @@
     dataTimer = setTimeout(function () { if (window.DB && DB.invalidate) DB.invalidate(); refresh(true); }, 1500);
   };
   window.renderOutletHistory = function () { return refresh(true); };
-  window.OutletHistory = { refresh: refresh, open: openDetail, statusOf: statusOf, buildSegments: buildSegments, streakOf: streakOf, windowStats: windowStats };
+  window.OutletHistory = { refresh: refresh, open: openDetail, statusOf: statusOf, setBasis: setBasis, buildSegments: buildSegments, streakOf: streakOf, windowStats: windowStats };
 
   function init() {
     var panel = $('tab-outlet-history');
@@ -907,9 +970,18 @@
       if (!b || b.dataset.period === state.period) return;
       state.period = b.dataset.period;
       state.shown = PAGE;
-      try { localStorage.setItem(PREF_KEY, JSON.stringify({ period: state.period })); } catch (err) { /* ignore */ }
+      savePrefs();
       renderAll();
     });
+    syncBasisButtons();
+    var basisEl = $('oh-basis');
+    if (basisEl) {
+      basisEl.addEventListener('click', function (e) {
+        var b = e.target.closest('button[data-basis]');
+        if (!b) return;
+        setBasis(b.dataset.basis);
+      });
+    }
     $('oh-kpis').addEventListener('click', function (e) {
       var b = e.target.closest('button[data-quick]');
       if (!b) return;
