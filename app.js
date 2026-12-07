@@ -4506,8 +4506,9 @@ async function processSheetWorkbook(arrayBuffer, fp, ctx) {
       // sheet's own "last updated" time — Outlet History places the reading there
       dataAt: (window.DataFreshness && DataFreshness.get().dataAt) || null
     });
-    // share this reading with every user (Google Drive history)
-    if (window.CloudSync) window.CloudSync.pushRecord({ timestamp: now.getTime(), dataAt: (window.DataFreshness && DataFreshness.get().dataAt) || null, rawData: compactRaw }, 'sync');
+    // share this reading with every user (Google Drive history). Live (Firebase) data is already
+    // recorded by the backend itself, so live dashboards don't send it again.
+    if (window.CloudSync && !ctx.live) window.CloudSync.pushRecord({ timestamp: now.getTime(), dataAt: (window.DataFreshness && DataFreshness.get().dataAt) || null, rawData: compactRaw }, 'sync');
   }
   const trendOpen = document.getElementById('tab-performance-trend')?.classList.contains('active');
   if (trendOpen && typeof loadUploadHistory === 'function') await loadUploadHistory();

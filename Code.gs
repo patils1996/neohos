@@ -1563,8 +1563,12 @@ function territoryCol_(header) {
 /** Runs every minute. Publishes only the tabs whose stamp changed. */
 function publishLive(force) {
   if (!propGet_('FIREBASE_DB_URL')) return { skipped: 'no FIREBASE_DB_URL' };
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return { skipped: 'busy' };
+  // Own "busy" flag (not the script lock): dashboard history saves hold the script lock for up to
+  // a minute and must never hold up the live upload.
+  const cache = CacheService.getScriptCache();
+  const busy = cache.get('LIVE_BUSY');
+  if (busy && Date.now() - Number(busy) < 5 * 60000) { Logger.log('Previous upload still running'); return { skipped: 'busy' }; }
+  cache.put('LIVE_BUSY', String(Date.now()), 360);
   let result = null, uptimeChanged = false;
   try {
     const ss = SpreadsheetApp.openById(SHARED.UPTIME_SHEET_ID);
@@ -1646,7 +1650,7 @@ function publishLive(force) {
 
     result = { published: changed, at: metaPrev.at };
   } finally {
-    lock.releaseLock();
+    cache.remove('LIVE_BUSY');
   }
   // Day history in Google Drive follows the same change (after the lock: it takes its own)
   if (uptimeChanged) { try { recordUptimeHistory(); } catch (e) { Logger.log('history: ' + e); } }
