@@ -46,24 +46,32 @@ You can run `testDailyBackupNow()` manually from Apps Script to verify the Drive
 
 ## Live data with Firebase (instant updates)
 
-The backend can copy every change in the uptime Google Sheet to a free Firebase
-Realtime Database. Dashboards then open in ~2 seconds and update by themselves
-within seconds of the sheet changing (no 19 MB Excel download). History stays in
-Google Drive. Without this setup the dashboard keeps using the Google Sheet.
+The backend copies every change in the uptime Google Sheet to a free Firebase
+Realtime Database. Dashboards open in ~1 second and update by themselves within
+seconds of the sheet changing (no 19 MB Excel download). History stays in Google
+Drive. If Firebase is not set up or not reachable, the dashboard uses the Google Sheet.
+
+Current setup: Firebase project **BPCL Automation Live** (belgaumbpcl@gmail.com),
+database `https://bpcl-automation-live-default-rtdb.asia-southeast1.firebasedatabase.app`.
+
+The script signs in to Firebase as its owner (Google sign-in), so **no secret key is
+used**. The script owner must be an owner/editor of the Firebase project.
 
 1. https://console.firebase.google.com → **Add project** (free Spark plan, Analytics off).
-2. **Build → Realtime Database → Create database** (location: Singapore / asia-southeast1, start in *locked mode*).
+2. **Build → Realtime Database → Create database** (Singapore / asia-southeast1, *locked mode*).
 3. **Rules** tab → paste and **Publish**:
    ```json
    { "rules": { "live": { ".read": true }, "signals": { ".read": true }, ".write": false } }
    ```
-4. **Project settings → Service accounts → Database secrets → Show** → copy the secret.
-5. Apps Script project **BPCL_Automation** → **Project Settings → Script properties**:
-   - `FIREBASE_DB_URL` = the database URL (e.g. `https://bpcl-live-default-rtdb.asia-southeast1.firebasedatabase.app`)
-   - `FIREBASE_SECRET` = the secret from step 4 (keep it private)
-6. Paste the new `Code.gs`, Save, run **setupLiveData** once (installs a 1-minute check).
-7. **Deploy → Manage deployments → Edit → New version → Deploy** (same URL).
+4. Apps Script project **BPCL_Automation**:
+   - Project Settings → tick **Show "appsscript.json" manifest file in editor**, and replace
+     `appsscript.json` with the copy in this repo (it adds the `firebase.database` and
+     `userinfo.email` scopes).
+   - Script properties → `FIREBASE_DB_URL` = the database URL.
+   - Paste the new `Code.gs`, Save, run **testFirebaseAuth** (allow access when asked),
+     then run **setupLiveData** once (installs the 1-minute check).
+5. **Deploy → Manage deployments → Edit → New version → Deploy** (same URL).
 
 The dashboard finds the database through the backend's `ping`, so no dashboard
-setting is needed. Check it: open the dashboard — the header shows
-"Loaded: Live (instant updates)".
+setting is needed. Check: the header shows "Loaded: Live (instant updates)".
+Data usage: Firebase → Realtime Database → **Usage** (free plan: 1 GB stored, 10 GB/month download).

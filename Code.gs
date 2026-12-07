@@ -1445,7 +1445,9 @@ function testHistoryNow() { Logger.log(JSON.stringify(recordUptimeHistory())); L
  *   /live/tab/<tank tab>/<territory> base64(gzip(JSON rows))  — tank tabs split by territory (loaded on demand)
  *   /signals/remarks                remarks version (dashboards reload remarks at once)
  *
- * Setup (once): Script properties FIREBASE_DB_URL and FIREBASE_SECRET, then run setupLiveData().
+ * Setup (once): Script property FIREBASE_DB_URL, then run setupLiveData(). The script signs in to
+ * Firebase as its owner (appsscript.json oauthScopes include firebase.database + userinfo.email),
+ * so the owner of this script must be an owner/editor of the Firebase project. No secret key needed.
  * ===================================================================== */
 
 const LIVE = {
@@ -1465,17 +1467,28 @@ function fbUrl_() {
 }
 
 function fbRequest_(method, path, body) {
-  const secret = propGet_('FIREBASE_SECRET');
+  // Signs in to Firebase as the script owner (Google OAuth: scopes firebase.database + userinfo.email
+  // in appsscript.json) — no secret key needed. A legacy FIREBASE_SECRET is used only if OAuth is refused.
+  const base = fbUrl_() + '/' + path.replace(/^\/+/, '') + '.json';
   const opts = { method: method, contentType: 'application/json', muteHttpExceptions: true };
-  let url = fbUrl_() + '/' + path.replace(/^\/+/, '') + '.json';
-  if (secret) url += '?auth=' + encodeURIComponent(secret);
-  else opts.headers = { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() };
   if (body !== undefined) opts.payload = JSON.stringify(body);
-  const res = UrlFetchApp.fetch(url, opts);
-  const code = res.getResponseCode();
-  if (code >= 300) throw new Error('Firebase ' + method + ' ' + path + ' → ' + code + ': ' + res.getContentText().substring(0, 300));
+  let res = UrlFetchApp.fetch(base, Object.assign({ headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } }, opts));
+  let code = res.getResponseCode(), mode = 'oauth';
+  const secret = propGet_('FIREBASE_SECRET');
+  if ((code === 401 || code === 403) && secret) {
+    res = UrlFetchApp.fetch(base + '?auth=' + encodeURIComponent(secret), opts);
+    code = res.getResponseCode(); mode = 'secret';
+  }
+  if (propGet_('FIREBASE_AUTH_MODE') !== mode) propSet_('FIREBASE_AUTH_MODE', mode);
+  if (code >= 300) throw new Error('Firebase ' + method + ' ' + path + ' → ' + code + ' (' + mode + '): ' + res.getContentText().substring(0, 300));
   const txt = res.getContentText();
   return txt ? JSON.parse(txt) : null;
+}
+
+/** Run from the editor: checks that the backend can write to Firebase and how it signs in. */
+function testFirebaseAuth() {
+  fbRequest_('PUT', 'signals/authCheck', { at: Date.now() });
+  Logger.log('Firebase write OK, signed in with: ' + propGet_('FIREBASE_AUTH_MODE'));
 }
 
 /** Firebase keys may not contain . # $ [ ] / */
@@ -1642,7 +1655,7 @@ function signalRemarks_() {
   try { fbRequest_('PUT', 'signals/remarks', { v: remarksVersion_(), at: Date.now() }); } catch (e) { Logger.log('signal: ' + e); }
 }
 
-/** Run once from the editor after setting FIREBASE_DB_URL and FIREBASE_SECRET. */
+/** Run once from the editor after setting FIREBASE_DB_URL. */
 function setupLiveData() {
   ['publishLive', 'recordUptimeHistory'].forEach(function (h) {
     ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === h) ScriptApp.deleteTrigger(t); });
