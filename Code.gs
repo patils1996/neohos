@@ -1569,6 +1569,7 @@ function territoryCol_(header) {
 
 /** Runs every minute. Publishes only the tabs whose stamp changed. */
 function publishLive(force) {
+  force = force === true;   // a time trigger passes an event object here — that is not "force"
   if (!propGet_('FIREBASE_DB_URL')) return { skipped: 'no FIREBASE_DB_URL' };
   // Own "busy" flag (not the script lock): dashboard history saves hold the script lock for up to
   // a minute and must never hold up the live upload.
