@@ -43,3 +43,27 @@ For India time, set the Apps Script project timezone to **Asia/Kolkata (GMT+05:3
 The GitHub Pages dashboard automatically pushes the current offline/partially-online Day Monitoring rows to the shared backend every 10 minutes and immediately after a fresh live-data sync. Dependency/Responsibility and Complaint Remarks continue to sync whenever changed.
 
 You can run `testDailyBackupNow()` manually from Apps Script to verify the Drive archive before waiting for the nightly trigger.
+
+## Live data with Firebase (instant updates)
+
+The backend can copy every change in the uptime Google Sheet to a free Firebase
+Realtime Database. Dashboards then open in ~2 seconds and update by themselves
+within seconds of the sheet changing (no 19 MB Excel download). History stays in
+Google Drive. Without this setup the dashboard keeps using the Google Sheet.
+
+1. https://console.firebase.google.com → **Add project** (free Spark plan, Analytics off).
+2. **Build → Realtime Database → Create database** (location: Singapore / asia-southeast1, start in *locked mode*).
+3. **Rules** tab → paste and **Publish**:
+   ```json
+   { "rules": { "live": { ".read": true }, "signals": { ".read": true }, ".write": false } }
+   ```
+4. **Project settings → Service accounts → Database secrets → Show** → copy the secret.
+5. Apps Script project **BPCL_Automation** → **Project Settings → Script properties**:
+   - `FIREBASE_DB_URL` = the database URL (e.g. `https://bpcl-live-default-rtdb.asia-southeast1.firebasedatabase.app`)
+   - `FIREBASE_SECRET` = the secret from step 4 (keep it private)
+6. Paste the new `Code.gs`, Save, run **setupLiveData** once (installs a 1-minute check).
+7. **Deploy → Manage deployments → Edit → New version → Deploy** (same URL).
+
+The dashboard finds the database through the backend's `ping`, so no dashboard
+setting is needed. Check it: open the dashboard — the header shows
+"Loaded: Live (instant updates)".

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bpcl-dashboard-v67';
+const CACHE_NAME = 'bpcl-dashboard-v68';
 const ASSETS = [
   './',
   './index.html',
@@ -38,6 +38,7 @@ const ASSETS = [
   './outlet_history.js',
   './outlet_history.css',
   './cloud_sync.js',
+  './firebase_live.js',
   './whatsapp_alerts.js',
   './whatsapp_config.js',
   './day_monitoring_config.js',
@@ -69,7 +70,7 @@ self.addEventListener('activate', (e) => {
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          if (key !== CACHE_NAME && key.indexOf('bpcl-fb-live') !== 0) { // keep the saved live data copy
             return caches.delete(key);
           }
         })

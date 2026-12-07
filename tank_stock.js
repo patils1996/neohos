@@ -1075,7 +1075,7 @@
     notifyDashboard();
     // Heavy redraw only when the page is on screen; otherwise when it is opened
     if (isVisible()) renderDashboard(); else renderPending = true;
-    if ($('dataStatus')) $('dataStatus').innerHTML = statusLine('Google Sheet');
+    if ($('dataStatus')) $('dataStatus').innerHTML = statusLine(String(fp || loadedFp || '').indexOf('fb:') === 0 ? 'Live data' : 'Google Sheet');
     if ($('updatedAt')) $('updatedAt').textContent = 'Stock refreshed at ' + new Date().toLocaleTimeString();
   }
 
@@ -1111,6 +1111,15 @@
     deferredPromise = (async () => {
       try {
         markLoading();
+        if (src.kind === 'live' && typeof src.load === 'function') {
+          // Firebase live data: only the territories in scope, already as row objects
+          const t = await src.load();
+          const foundLive = !!(t && (t.latest || t.hourly || t.onboarded));
+          if (window.__sheetSync) window.__sheetSync.tankFound = foundLive;
+          ingestSheets(t, src.fp);
+          markSynced(Date.now(), foundLive);
+          return true;
+        }
         let buf = null;
         if (src.kind === 'file' && src.file) {
           buf = await src.file.arrayBuffer();

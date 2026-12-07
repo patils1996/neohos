@@ -47,7 +47,8 @@ function doGet(e) {
     if (action === 'remarks') return json_(apiGetRemarks_(e.parameter.since));
     if (action === 'historyIndex') return json_(apiHistoryIndex_(e.parameter.since));
     if (action === 'historyDays') return historyDaysOutput_(e.parameter.dates, e.parameter.gz === '1');
-    if (action === 'ping') return json_({success:true, serverTime:new Date().toISOString(), version:2});
+    if (action === 'ping') return json_({success:true, serverTime:new Date().toISOString(), version:3,
+      live: propGet_('FIREBASE_DB_URL') ? { dbUrl: propGet_('FIREBASE_DB_URL').replace(/\/+$/, '') } : null});
 
     if (action !== 'get') return json_({success:false, message:'Unsupported GET action'});
 
@@ -966,6 +967,7 @@ function apiSaveRemarks_(payload) {
         log.getRange(log.getLastRow() + 1, 1, logRows.length, 7).setNumberFormat('@').setValues(logRows);
       }
       propSet_('REMARKS_VERSION', String(now.getTime()));
+      signalRemarks_();
     }
     return {
       success: true,
@@ -1427,3 +1429,230 @@ function writeHistoryDayCsv_(date) {
 
 /** Manual test from the editor. */
 function testHistoryNow() { Logger.log(JSON.stringify(recordUptimeHistory())); Logger.log(JSON.stringify(apiHistoryIndex_(''))); }
+
+/* =====================================================================
+ * LIVE DATA — Firebase Realtime Database (instant updates for every user)
+ * ---------------------------------------------------------------------
+ * Every minute: if a tab of the uptime Google Sheet changed ('Last Updated'
+ * tab stamps), its rows are published to Firebase. Dashboards keep an open
+ * connection to /live/meta and download only what changed, in a small
+ * compressed form — no 19 MB Excel download, no waiting for a refresh.
+ * Day history stays in Google Drive (recordUptimeHistory, above).
+ *
+ * Firebase layout
+ *   /live/meta                      { v, at, tabs:{uptime|latest|hourly|onboarded:{v, stamp, name, rows, parts}}, lastUpdated, territories }
+ *   /live/tab/uptime/_all           base64(gzip(JSON rows))   — whole uptime tab (every page compares territories)
+ *   /live/tab/<tank tab>/<territory> base64(gzip(JSON rows))  — tank tabs split by territory (loaded on demand)
+ *   /signals/remarks                remarks version (dashboards reload remarks at once)
+ *
+ * Setup (once): Script properties FIREBASE_DB_URL and FIREBASE_SECRET, then run setupLiveData().
+ * ===================================================================== */
+
+const LIVE = {
+  TABS: [
+    { key: 'uptime', match: null, split: false },
+    { key: 'latest', match: /^(last|latest|current)\s*(updated)?\s*stock/i, split: true },
+    { key: 'hourly', match: /hourly/i, split: true },
+    { key: 'onboarded', match: /onboard|tank\s*(map|master|list)/i, split: true }
+  ],
+  MAPPING_RE: /^(te|eo)[-\s]?so\s*map/i
+};
+
+function fbUrl_() {
+  const u = propGet_('FIREBASE_DB_URL').replace(/\/+$/, '');
+  if (!u) throw new Error('Set the script property FIREBASE_DB_URL first');
+  return u;
+}
+
+function fbRequest_(method, path, body) {
+  const secret = propGet_('FIREBASE_SECRET');
+  const opts = { method: method, contentType: 'application/json', muteHttpExceptions: true };
+  let url = fbUrl_() + '/' + path.replace(/^\/+/, '') + '.json';
+  if (secret) url += '?auth=' + encodeURIComponent(secret);
+  else opts.headers = { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() };
+  if (body !== undefined) opts.payload = JSON.stringify(body);
+  const res = UrlFetchApp.fetch(url, opts);
+  const code = res.getResponseCode();
+  if (code >= 300) throw new Error('Firebase ' + method + ' ' + path + ' → ' + code + ': ' + res.getContentText().substring(0, 300));
+  const txt = res.getContentText();
+  return txt ? JSON.parse(txt) : null;
+}
+
+/** Firebase keys may not contain . # $ [ ] / */
+function fbKey_(s) {
+  s = String(s == null ? '' : s).trim();
+  if (!s) return '_none';
+  return s.replace(/[.#$\[\]\/%]/g, function (c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase(); });
+}
+
+function gzipB64_(obj) {
+  const blob = Utilities.newBlob(JSON.stringify(obj), 'application/json');
+  return Utilities.base64Encode(Utilities.gzip(blob).getBytes());
+}
+
+/** Same values the dashboard gets from the Excel export: dates → Excel serial numbers, blanks → null, trailing blanks dropped. */
+function liveRows_(values, tz) {
+  const out = new Array(values.length);
+  for (let r = 0; r < values.length; r++) {
+    const src = values[r];
+    let end = src.length;
+    while (end > 0 && (src[end - 1] === '' || src[end - 1] == null)) end--;
+    const row = new Array(end);
+    for (let c = 0; c < end; c++) {
+      const v = src[c];
+      if (v === '' || v == null) row[c] = null;
+      else if (v instanceof Date) row[c] = dateSerial_(v, tz);
+      else row[c] = v;
+    }
+    out[r] = row;
+  }
+  return out;
+}
+
+function dateSerial_(d, tz) {
+  const p = Utilities.formatDate(d, tz, 'yyyy,MM,dd,HH,mm,ss').split(',').map(Number);
+  const ms = Date.UTC(p[0], p[1] - 1, p[2], p[3], p[4], p[5]);
+  const serial = ms / 86400000 + 25569;            // 1970-01-01 = 25569
+  return Math.round(serial * 86400) / 86400;
+}
+
+function findTab_(ss, def) {
+  if (def.key === 'uptime') return pickUptimeTab_(ss);
+  return ss.getSheets().filter(function (s) { return def.match.test(s.getName().trim()); })[0] || null;
+}
+
+/** Per-tab stamps from the 'Last Updated' tab: { 'uptime': iso, 'last stock': iso, ... } (lower-case tab names) */
+function readTabStamps_(ss) {
+  const sh = ss.getSheetByName('Last Updated');
+  if (!sh) return { values: [], stamps: {} };
+  const v = sh.getDataRange().getValues();
+  const stamps = {};
+  if (v.length) {
+    const head = v[0].map(function (h) { return String(h).toLowerCase(); });
+    const iIso = head.findIndex(function (h) { return /iso/.test(h); });
+    for (let r = 1; r < v.length; r++) {
+      const name = String(v[r][0] || '').trim().toLowerCase();
+      const cell = iIso >= 0 ? v[r][iIso] : '';
+      const t = cell instanceof Date ? cell.getTime() : Date.parse(String(cell || ''));
+      if (name && t) stamps[name] = t;
+    }
+  }
+  return { values: v, stamps: stamps };
+}
+
+function territoryCol_(header) {
+  return header.findIndex(function (h) {
+    const s = String(h == null ? '' : h).trim().toLowerCase();
+    return s === 'territory' || s === 'territory name' || s === 'territory_name';
+  });
+}
+
+/** Runs every minute. Publishes only the tabs whose stamp changed. */
+function publishLive(force) {
+  if (!propGet_('FIREBASE_DB_URL')) return { skipped: 'no FIREBASE_DB_URL' };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return { skipped: 'busy' };
+  let result = null, uptimeChanged = false;
+  try {
+    const ss = SpreadsheetApp.openById(SHARED.UPTIME_SHEET_ID);
+    const tz = ss.getSpreadsheetTimeZone() || SHARED.TZ;
+    const info = readTabStamps_(ss);
+    let state = {};
+    try { state = JSON.parse(propGet_('LIVE_STATE') || '{}'); } catch (e) { state = {}; }
+    const metaPrev = state.meta || { tabs: {} };
+    const update = {};
+    const changed = [];
+    const now = Date.now();
+
+    LIVE.TABS.forEach(function (def) {
+      const sh = findTab_(ss, def);
+      if (!sh) return;
+      const name = sh.getName();
+      const stamp = info.stamps[name.trim().toLowerCase()] || 0;
+      const prev = metaPrev.tabs[def.key];
+      // No stamp for this tab → fall back to the sheet's size as a change signal
+      const sig = stamp ? 'T' + stamp : 'N' + sh.getLastRow() + 'x' + sh.getLastColumn();
+      if (!force && prev && prev.sig === sig) return;
+      const values = liveRows_(sh.getDataRange().getValues(), tz);
+      const header = values[0] || [];
+      const v = now;
+      const entry = { v: v, sig: sig, stamp: stamp ? new Date(stamp).toISOString() : '', name: name, rows: Math.max(0, values.length - 1) };
+      if (!def.split) {
+        update['live/tab/' + def.key + '/_all'] = gzipB64_(values);
+        entry.parts = ['_all'];
+      } else {
+        const tc = territoryCol_(header);
+        const groups = {};
+        for (let r = 1; r < values.length; r++) {
+          const k = fbKey_(tc >= 0 ? values[r][tc] : '');
+          (groups[k] = groups[k] || [header]).push(values[r]);
+        }
+        // remove territories that disappeared
+        (prev && prev.parts || []).forEach(function (k) { if (!groups[k]) update['live/tab/' + def.key + '/' + k] = null; });
+        entry.parts = Object.keys(groups);
+        entry.parts.forEach(function (k) { update['live/tab/' + def.key + '/' + k] = gzipB64_(groups[k]); });
+      }
+      metaPrev.tabs[def.key] = entry;
+      changed.push(def.key);
+      if (def.key === 'uptime') {
+        uptimeChanged = true;
+        const tc = territoryCol_(header), set = {};
+        if (tc >= 0) for (let r = 1; r < values.length; r++) { const t = values[r][tc]; if (t) set[String(t).trim()] = 1; }
+        metaPrev.territories = Object.keys(set).sort();
+      }
+    });
+
+    // small extra tabs ride along in meta: 'Last Updated' and the TE-SO map
+    const lastUpd = liveRows_(info.values, tz);
+    const mapSh = ss.getSheets().filter(function (s) { return LIVE.MAPPING_RE.test(s.getName().trim()); })[0];
+    const mapping = mapSh ? liveRows_(mapSh.getDataRange().getValues(), tz) : null;
+    const extraSig = JSON.stringify([lastUpd, mapping]).length + ':' + JSON.stringify(lastUpd);
+    if (!changed.length && !force && metaPrev.extraSig === extraSig) { result = { skipped: 'unchanged' }; return result; }
+
+    metaPrev.v = now;
+    metaPrev.at = new Date(now).toISOString();
+    metaPrev.extraSig = extraSig;
+    const meta = {
+      v: now, at: metaPrev.at, tabs: {},
+      territories: metaPrev.territories || [],
+      lastUpdated: { name: 'Last Updated', rows: lastUpd },
+      mapping: mapping ? { name: mapSh.getName(), rows: mapping } : null
+    };
+    Object.keys(metaPrev.tabs).forEach(function (k) {
+      const t = metaPrev.tabs[k];
+      meta.tabs[k] = { v: t.v, stamp: t.stamp, name: t.name, rows: t.rows, parts: t.parts };
+    });
+    update['live/meta'] = meta;
+    fbRequest_('PATCH', '', update);       // one atomic multi-path write: data first, meta in the same commit
+    state.meta = metaPrev;
+    propSet_('LIVE_STATE', JSON.stringify(state));
+
+    result = { published: changed, at: metaPrev.at };
+  } finally {
+    lock.releaseLock();
+  }
+  // Day history in Google Drive follows the same change (after the lock: it takes its own)
+  if (uptimeChanged) { try { recordUptimeHistory(); } catch (e) { Logger.log('history: ' + e); } }
+  return result;
+}
+
+/** Tell every open dashboard that remarks changed (called after a save). */
+function signalRemarks_() {
+  if (!propGet_('FIREBASE_DB_URL')) return;
+  try { fbRequest_('PUT', 'signals/remarks', { v: remarksVersion_(), at: Date.now() }); } catch (e) { Logger.log('signal: ' + e); }
+}
+
+/** Run once from the editor after setting FIREBASE_DB_URL and FIREBASE_SECRET. */
+function setupLiveData() {
+  ['publishLive', 'recordUptimeHistory'].forEach(function (h) {
+    ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === h) ScriptApp.deleteTrigger(t); });
+  });
+  ScriptApp.newTrigger('publishLive').timeBased().everyMinutes(1).create();
+  // History still has its own safety net (in case Firebase is unreachable)
+  ScriptApp.newTrigger('recordUptimeHistory').timeBased().everyMinutes(30).create();
+  propSet_('LIVE_STATE', '{}');
+  Logger.log(JSON.stringify(publishLive(true)));
+  signalRemarks_();
+}
+
+function testLiveNow() { Logger.log(JSON.stringify(publishLive(true))); }

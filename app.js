@@ -175,12 +175,18 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
   };
 
-  // Startup: show the copy saved on this device straight away, then refresh from Google after first paint
-  const shownFromCache = await window.loadFromSheetCache();
+  // Startup: show the copy saved on this device straight away, then connect to live data
+  // (Firebase) — or, when that is not set up / not reachable, refresh from the Google Sheet.
+  const FL = window.FirebaseLive && window.FirebaseLive.enabled() ? window.FirebaseLive : null;
+  const shownFromCache = (FL && await FL.loadCached()) || await window.loadFromSheetCache();
+  const goLive = () => FL ? FL.start() : Promise.resolve(false);
   if (shownFromCache) {
     setTimeout(() => {
-      window.syncGoogleSheet(true).catch(err => console.warn('Background Google Sheet refresh failed; showing the saved copy.', err));
+      goLive().then(ok => ok || window.syncGoogleSheet(true, { sheet: true }))
+        .catch(err => console.warn('Background refresh failed; showing the saved copy.', err));
     }, 700);
+  } else if (FL && await goLive().catch(() => false)) {
+    // live data on screen
   } else {
     try {
       await window.syncGoogleSheet(true); // first run on this device
@@ -4415,8 +4421,10 @@ async function fetchSheetStamp() {
 
 /** Shared pipeline: workbook bytes → every menu. Used for live sync and for the saved copy. */
 async function processSheetWorkbook(arrayBuffer, fp, ctx) {
-  // Parse only Stage 1 (uptime / mapping / history / meta); Tank Stock sheets load lazily when opened
-  const book = await WorkbookReader.read(arrayBuffer, { sheetsMode: 'stage1' });
+  // Parse only Stage 1 (uptime / mapping / history / meta); Tank Stock sheets load lazily when opened.
+  // Firebase live data arrives already as a book (ctx.book).
+  ctx = ctx || {};
+  const book = ctx.book || await WorkbookReader.read(arrayBuffer, { sheetsMode: 'stage1' });
   const hasTankSheets = book.sheets.some(s => s.kind && s.kind.indexOf('tank_') === 0);
 
   const mapAoa = book.byKind('mapping');
@@ -4437,7 +4445,9 @@ async function processSheetWorkbook(arrayBuffer, fp, ctx) {
   window.__sheetSync.at = Date.now();
   window.__sheetSync.tankFound = hasTankSheets;
 
-  if (window.TankStock && window.TankStock.setDeferredSource) {
+  if (window.TankStock && window.TankStock.setDeferredSource && ctx.tankSource) {
+    window.TankStock.setDeferredSource(ctx.tankSource);
+  } else if (window.TankStock && window.TankStock.setDeferredSource) {
     window.TankStock.setDeferredSource({
       kind: (ctx && ctx.fromFile) ? 'file' : 'sheetcache',
       file: (ctx && ctx.fromFile) || null,
@@ -4450,7 +4460,12 @@ async function processSheetWorkbook(arrayBuffer, fp, ctx) {
   document.getElementById('upload-landing-view').style.display = 'none';
   document.getElementById('dashboard-active-view').style.display = 'flex';
   const meta = document.getElementById('file-meta');
-  if (meta) { meta.textContent = `Loaded: Google Sheet${ctx.fromCache ? ' (saved copy, updating…)' : ' Live Sync'} (${rawDataRows.length} rows)`; meta.style.display = 'block'; }
+  if (meta) {
+    meta.textContent = ctx.live
+      ? `Loaded: Live${ctx.fromCache ? ' (saved copy, connecting…)' : ' (instant updates)'} · ${rawDataRows.length} rows`
+      : `Loaded: Google Sheet${ctx.fromCache ? ' (saved copy, updating…)' : ' Live Sync'} (${rawDataRows.length} rows)`;
+    meta.style.display = 'block';
+  }
   const btnSync = document.getElementById('btn-sync-sheet');
   if (btnSync) btnSync.style.display = 'inline-flex';
 
@@ -4498,6 +4513,8 @@ async function processSheetWorkbook(arrayBuffer, fp, ctx) {
   if (trendOpen && typeof loadUploadHistory === 'function') await loadUploadHistory();
 }
 
+window.processSheetWorkbook = processSheetWorkbook;
+
 /** Open instantly from the copy saved on this device. Returns true if shown. */
 window.loadFromSheetCache = async function () {
   const c = await SheetCache.load();
@@ -4518,6 +4535,11 @@ window.loadFromSheetCache = async function () {
 window.syncGoogleSheet = async function(silent = false, opts = {}) {
   if (typeof silent !== 'boolean') silent = false;        // called straight from a click handler
   if (window.__sheetSync.busy) return window.__sheetSync.busy;
+  // Live (Firebase) connection open: data is already current — no 19 MB export needed
+  if (window.FirebaseLive && window.FirebaseLive.connected() && !opts.sheet) {
+    try { await window.FirebaseLive.refresh(!silent); return; }
+    catch (e) { console.warn('[Live] refresh failed, falling back to the Google Sheet', e); }
+  }
   const run = (async () => {
     const btns = [document.getElementById('btn-sync-sheet'), document.getElementById('tsSyncBtn')].filter(Boolean);
     const haveData = Array.isArray(window.rawDataRows) && window.rawDataRows.length > 0;
