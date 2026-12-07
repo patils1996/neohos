@@ -1318,7 +1318,14 @@ function recordUptimeHistory() {
   const parsed = parseUptimeValues_(sh.getDataRange().getValues());
   if (!parsed.rows.length) return { skipped: 'no rows' };
   const t = stamp && stamp <= Date.now() + 5 * 60000 ? stamp : Date.now();
-  const res = addReadings_([{ t: t, rows: parsed.rows, meta: parsed.meta, src: 'server' }]);
+  let res;
+  try {
+    res = addReadings_([{ t: t, rows: parsed.rows, meta: parsed.meta, src: 'server' }]);
+  } catch (e) {
+    // Another save was holding the history lock: not an error — the next run records this reading
+    if (/lock/i.test(String(e && e.message))) { Logger.log('History busy, will retry on the next run'); return { skipped: 'busy' }; }
+    throw e;
+  }
   if (stamp) propSet_('HIST_LAST_SRC_T', String(stamp));
   return res;
 }
