@@ -1570,9 +1570,13 @@ function publishLive(force) {
     const ss = SpreadsheetApp.openById(SHARED.UPTIME_SHEET_ID);
     const tz = ss.getSpreadsheetTimeZone() || SHARED.TZ;
     const info = readTabStamps_(ss);
-    let state = {};
-    try { state = JSON.parse(propGet_('LIVE_STATE') || '{}'); } catch (e) { state = {}; }
-    const metaPrev = state.meta || { tabs: {} };
+    // What was last uploaded is read back from Firebase itself (not from Script properties,
+    // which can be overwritten when someone saves the Project Settings page).
+    let fbMeta = null;
+    try { fbMeta = fbRequest_('GET', 'live/meta'); } catch (e) { Logger.log('meta read: ' + e); }
+    const metaPrev = { tabs: {}, territories: (fbMeta && fbMeta.territories) || [], extraSig: (fbMeta && fbMeta.extraSig) || '' };
+    if (fbMeta && fbMeta.tabs) Object.keys(fbMeta.tabs).forEach(function (k) { metaPrev.tabs[k] = fbMeta.tabs[k]; });
+    const why = [];
     const update = {};
     const changed = [];
     const now = Date.now();
@@ -1586,6 +1590,7 @@ function publishLive(force) {
       // No stamp for this tab → fall back to the sheet's size as a change signal
       const sig = stamp ? 'T' + stamp : 'N' + sh.getLastRow() + 'x' + sh.getLastColumn();
       if (!force && prev && prev.sig === sig) return;
+      why.push(def.key + ': ' + (prev ? prev.sig : 'none') + ' -> ' + sig);
       const values = liveRows_(sh.getDataRange().getValues(), tz);
       const header = values[0] || [];
       const v = now;
@@ -1619,26 +1624,25 @@ function publishLive(force) {
     const lastUpd = liveRows_(info.values, tz);
     const mapSh = ss.getSheets().filter(function (s) { return LIVE.MAPPING_RE.test(s.getName().trim()); })[0];
     const mapping = mapSh ? liveRows_(mapSh.getDataRange().getValues(), tz) : null;
-    const extraSig = JSON.stringify([lastUpd, mapping]).length + ':' + JSON.stringify(lastUpd);
+    const extraSig = String(JSON.stringify([lastUpd, mapping]).length) + ':' + Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, JSON.stringify([lastUpd, mapping])));
     if (!changed.length && !force && metaPrev.extraSig === extraSig) { result = { skipped: 'unchanged' }; return result; }
 
     metaPrev.v = now;
     metaPrev.at = new Date(now).toISOString();
     metaPrev.extraSig = extraSig;
     const meta = {
-      v: now, at: metaPrev.at, tabs: {},
+      v: now, at: metaPrev.at, tabs: {}, extraSig: extraSig,
       territories: metaPrev.territories || [],
       lastUpdated: { name: 'Last Updated', rows: lastUpd },
       mapping: mapping ? { name: mapSh.getName(), rows: mapping } : null
     };
     Object.keys(metaPrev.tabs).forEach(function (k) {
       const t = metaPrev.tabs[k];
-      meta.tabs[k] = { v: t.v, stamp: t.stamp, name: t.name, rows: t.rows, parts: t.parts };
+      meta.tabs[k] = { v: t.v, sig: t.sig || '', stamp: t.stamp, name: t.name, rows: t.rows, parts: t.parts };
     });
     update['live/meta'] = meta;
     fbRequest_('PATCH', '', update);       // one atomic multi-path write: data first, meta in the same commit
-    state.meta = metaPrev;
-    propSet_('LIVE_STATE', JSON.stringify(state));
+    Logger.log('Published ' + (changed.join(', ') || 'stamps only') + ' in ' + Math.round((Date.now() - now) / 1000) + ' s. ' + why.join('; '));
 
     result = { published: changed, at: metaPrev.at };
   } finally {
@@ -1663,7 +1667,6 @@ function setupLiveData() {
   ScriptApp.newTrigger('publishLive').timeBased().everyMinutes(1).create();
   // History still has its own safety net (in case Firebase is unreachable)
   ScriptApp.newTrigger('recordUptimeHistory').timeBased().everyMinutes(30).create();
-  propSet_('LIVE_STATE', '{}');
   Logger.log(JSON.stringify(publishLive(true)));
   signalRemarks_();
 }
