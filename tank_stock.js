@@ -34,6 +34,9 @@
   let source = '';          // 'sheet' | 'files' | ''
   let lastSyncAt = 0;
   let renderPending = false;
+  let deferredSource = null; // { kind: 'sheetcache'|'file', file, fp, found, at }
+  let deferredPromise = null;
+  let loadedFp = null;
 
   // Older versions copied the whole tank data into localStorage (slow, ~5 MB limit) — free that space
   try { localStorage.removeItem('bpcl_tank_stock_cache'); localStorage.removeItem('bpcl_tank_mapping_v1'); } catch (e) { /* ignore */ }
@@ -251,6 +254,7 @@
 
   async function loadFiles(fileMap, forceMapping = false) {
     try {
+      if (!window.XLSX && window.ensureXLSX) await window.ensureXLSX();
       if (!window.XLSX) throw Error('Excel reader could not load. Check internet access and reload the page.');
       let parsed = {};
       for (const name of ['Stock hourly.xlsx', 'Last updated stock.xlsx']) {
@@ -1052,13 +1056,15 @@
     chip.innerHTML = `<span class="ts-dot ${state === 'ok' ? 'on' : state === 'warn' ? 'warn' : ''}"></span><span>${text}</span>`;
   }
 
-  function ingestSheets(t) {
+  function ingestSheets(t, fp) {
+    deferredSource = null;
+    if (fp) loadedFp = fp;
     const found = !!(t && (t.latest || t.hourly || t.onboarded));
     if (!found) {
       if ($('dataStatus') && !data.latest.length) {
         $('dataStatus').innerHTML = '<span class="ts-dot warn"></span> No tank sheets in the Google workbook yet — add sheets named <b>Last updated stock</b>, <b>Stock hourly</b> and <b>Onboarded tanks</b>.';
       }
-      if (!data.latest.length) tryPreloadLocalFiles();
+      if (!data.latest.length && isVisible()) tryPreloadLocalFiles();
       return;
     }
     if (t.latest) data.latest = t.latest;
@@ -1071,6 +1077,77 @@
     if (isVisible()) renderDashboard(); else renderPending = true;
     if ($('dataStatus')) $('dataStatus').innerHTML = statusLine('Google Sheet');
     if ($('updatedAt')) $('updatedAt').textContent = 'Stock refreshed at ' + new Date().toLocaleTimeString();
+  }
+
+  function setDeferredSource(src) {
+    deferredSource = src || null;
+    if (!src || !src.found) {
+      deferredSource = null;
+      markSynced(src && src.at, false);
+      if ($('dataStatus') && !data.latest.length) {
+        $('dataStatus').innerHTML = '<span class="ts-dot warn"></span> No tank sheets in the Google workbook yet — add sheets named <b>Last updated stock</b>, <b>Stock hourly</b> and <b>Onboarded tanks</b>.';
+      }
+      if (!data.latest.length && isVisible()) tryPreloadLocalFiles();
+      return;
+    }
+    // If the workbook changed, release stale tank rows so mobile RAM stays free until Tank Stock is opened
+    if (src.fp && loadedFp && src.fp !== loadedFp && !isVisible()) {
+      data = { hourly: [], onboarded: [], latest: [] };
+      allRO = [];
+      loadedFp = null;
+    }
+    markSynced(src.at || Date.now(), true);
+    if (isVisible()) ensureLoaded();
+  }
+
+  async function ensureLoaded() {
+    if (!deferredSource) return false;
+    if (deferredPromise) return deferredPromise;
+    const src = deferredSource;
+    if (src.fp && src.fp === loadedFp && (data.latest.length || data.hourly.length)) {
+      deferredSource = null;
+      return true;
+    }
+    deferredPromise = (async () => {
+      try {
+        markLoading();
+        let buf = null;
+        if (src.kind === 'file' && src.file) {
+          buf = await src.file.arrayBuffer();
+        } else if (window.SheetCache) {
+          const cached = await window.SheetCache.load();
+          if (cached && cached.buf && cached.buf.byteLength) {
+            buf = cached.buf;
+            cached.buf = null;
+          }
+        }
+        if (!buf && typeof window.resolveSheetExportUrl === 'function') {
+          const resp = await fetch(window.resolveSheetExportUrl(), { cache: 'no-store' });
+          if (resp.ok) buf = await resp.arrayBuffer();
+        }
+        if (!buf) {
+          if (isVisible()) tryPreloadLocalFiles();
+          return false;
+        }
+        const book = await window.WorkbookReader.read(buf, { sheetsMode: 'stage2' });
+        buf = null;
+        const tank = {
+          latest: book.byKind('tank_latest'),
+          hourly: book.byKind('tank_hourly'),
+          onboarded: book.byKind('tank_onboarded')
+        };
+        const found = !!(tank.latest || tank.hourly || tank.onboarded);
+        if (window.__sheetSync) window.__sheetSync.tankFound = found;
+        ingestSheets(tank, src.fp);
+        markSynced(Date.now(), found);
+        return true;
+      } catch (e) {
+        console.error('Tank sheets could not be read', e);
+        markSyncError(e && e.message);
+        return false;
+      }
+    })().finally(() => { deferredPromise = null; });
+    return deferredPromise;
   }
 
   function markSynced(at, found) {
@@ -1298,10 +1375,13 @@
     setTimeout(() => kpiPop.querySelector('.ts-kpop-x').focus(), 30);
   }
 
-  function downloadKpi(kind) {
+  async function downloadKpi(kind) {
     if (!kpiCur) return;
     const list = filteredKpiRows();
     if (!list.length) { window.showToast && showToast('Nothing to download', 'error'); return; }
+    if (kind === 'xlsx' && !window.XLSX && window.ensureXLSX) {
+      try { await window.ensureXLSX(); } catch (e) { /* fall back to CSV */ }
+    }
     const stamp = new Date();
     const pad = n => String(n).padStart(2, '0');
     const base = `Tank_Stock_${kpiCur.title.replace(/\s+/g, '_')}_${stamp.getFullYear()}-${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())}_${pad(stamp.getHours())}${pad(stamp.getMinutes())}`;
@@ -1325,9 +1405,12 @@
   // ---------------------------------------------------------------------------
   // Export the Retail Outlet Stock Summary table (all filtered rows, every page)
   // ---------------------------------------------------------------------------
-  function exportStockTable(kind) {
+  async function exportStockTable(kind) {
     const rows = kpiRows || [];
     if (!rows.length) { window.showToast && showToast('No outlets to export', 'error'); return; }
+    if (kind === 'xlsx' && !window.XLSX && window.ensureXLSX) {
+      try { await window.ensureXLSX(); } catch (e) { /* fall back to CSV */ }
+    }
     const cols = ['RO ID', 'Retail Outlet', 'Territory', 'Sales Area', 'RA Vendor', 'State',
       'EBMS Stock (KL)', 'EBMS Tankage (KL)', 'HSD Stock (KL)', 'HSD Tankage (KL)', 'Total Stock (KL)', 'Total Tankage (KL)', 'Stock %',
       'Tanks Online', 'Tanks', 'Status', 'Low Stock (≤10%)'];
@@ -1424,11 +1507,15 @@
   // Dashboard "low stock" chart follows the tank data
   function notifyDashboard() { if (typeof window.renderLowStockChart === 'function') setTimeout(window.renderLowStockChart, 0); }
 
-  window.TankStock = { ingestSheets, markSynced, markLoading, markSyncError, syncFromSheet, refreshLookup, onScopeChange, lowStockSites };
+  window.TankStock = { ingestSheets, setDeferredSource, ensureLoaded, markSynced, markLoading, markSyncError, syncFromSheet, refreshLookup, onScopeChange, lowStockSites };
 
   window.initTankStockDashboard = function() {
     // Events and Drive auto-connect run once; re-opening the menu only refreshes the view
     if (!tankInitDone) { initEvents(); return; }
+    if (deferredSource && deferredSource.found) {
+      ensureLoaded();
+      return;
+    }
     if (renderPending) { renderPending = false; renderDashboard(); }
     else if (allRO && allRO.length) {
       const terrEl = $('territory');
@@ -1444,7 +1531,10 @@
       }
       drawROTable();
     }
-    if (!data.latest.length && window.__sheetSync && !window.__sheetSync.busy && !window.__sheetSync.at) syncFromSheet(true);
+    if (!data.latest.length && window.__sheetSync) {
+      if (window.__sheetSync.at && window.__sheetSync.tankFound === false) tryPreloadLocalFiles();
+      else if (!window.__sheetSync.busy && !window.__sheetSync.at) syncFromSheet(true);
+    }
   };
 
   if (document.readyState === 'loading') {

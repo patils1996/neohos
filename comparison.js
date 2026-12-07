@@ -963,9 +963,12 @@
   // ---------------------------------------------------------------------------
   // Export
   // ---------------------------------------------------------------------------
-  window.exportComparisonData = function () {
+  window.exportComparisonData = async function () {
     const rows = State.view.length ? State.view : State.list;
     if (!rows.length) { toast('No comparison data to export.', 'error'); return; }
+    if (typeof XLSX === 'undefined' && window.ensureXLSX) {
+      try { await window.ensureXLSX(); } catch (e) { /* fall back to CSV */ }
+    }
     const snaps = State.dates.map(d => Store.get(d));
     const head = ['CC Code', 'Retail Outlet', 'Sales Area', 'Vendor', 'EO', 'SO',
       ...snaps.map((s, i) => `Day ${i + 1} ${s.display}`),
@@ -1054,6 +1057,9 @@
 
   // Import a past day's MIS/Raw Data Excel into IndexedDB history (does not touch live data)
   async function importPastFile(file, dateStr, timeStr) {
+    if (typeof XLSX === 'undefined' && window.ensureXLSX) {
+      try { await window.ensureXLSX(); } catch (e) { /* handled below */ }
+    }
     if (typeof XLSX === 'undefined' || typeof parseRawData !== 'function') throw new Error('Excel parser not available');
     const buf = await file.arrayBuffer();
     const wb = XLSX.read(new Uint8Array(buf), { type: 'array' });

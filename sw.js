@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bpcl-dashboard-v66';
+const CACHE_NAME = 'bpcl-dashboard-v67';
 const ASSETS = [
   './',
   './index.html',
@@ -78,20 +78,68 @@ self.addEventListener('activate', (e) => {
   );
 });
 
+const CACHE_FIRST_RE = /\/(xlsx\.full\.min\.js|chart\.umd\.min\.js|html2canvas\.min\.js|jspdf\.umd\.min\.js|favicon\.ico|favicon-32x32\.png|icon-192\.png|icon-512\.png|icon-maskable-192\.png|icon-maskable-512\.png|apple-touch-icon\.png|bpcl_emblem_official\.png|bpcl_logo_card\.png)$/i;
+
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   // Only handle same-origin GET requests; let API calls (Apps Script, Google Sheets, POSTs) go straight to the network
-  if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
-  // Network-first so new deployments show immediately; cached copy keeps the app working offline
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  // Heavy third-party libs & static icons: cache-first so mobile cold opens skip 1.6+ MB network roundtrips
+  if (CACHE_FIRST_RE.test(url.pathname)) {
+    e.respondWith(
+      caches.match(req, { ignoreSearch: true }).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res && res.ok && res.type === 'basic') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          }
+          return res;
+        });
+      })
+    );
+    return;
+  }
+
+  // App code & HTML: network-first with a 2.5s timeout so slow mobile connections fall back to cached shell fast
+  const offlineFallback = () =>
+    caches.match(req, { ignoreSearch: true }).then((res) => res || (req.mode === 'navigate' ? caches.match('./index.html') : undefined));
+
   e.respondWith(
-    fetch(req)
-      .then((res) => {
+    new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        offlineFallback().then((cached) => {
+          if (!settled && cached) {
+            settled = true;
+            resolve(cached);
+          }
+        });
+      }, 2500);
+
+      fetch(req).then((res) => {
+        clearTimeout(timer);
         if (res && res.ok && res.type === 'basic') {
           const copy = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
         }
-        return res;
-      })
-      .catch(() => caches.match(req, { ignoreSearch: true }).then((res) => res || (req.mode === 'navigate' ? caches.match('./index.html') : undefined)))
+        if (!settled) {
+          settled = true;
+          resolve(res);
+        }
+      }).catch((err) => {
+        clearTimeout(timer);
+        if (settled) return;
+        offlineFallback().then((cached) => {
+          if (settled) return;
+          settled = true;
+          if (cached) resolve(cached);
+          else resolve(Response.error ? Response.error() : new Response('', { status: 504 }));
+        });
+      });
+    })
   );
 });

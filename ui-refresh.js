@@ -98,6 +98,9 @@
       if (d.elements.line) { d.elements.line.tension = 0.35; d.elements.line.borderWidth = 2.25; }
       if (d.elements.point) { d.elements.point.radius = 3; d.elements.point.hoverRadius = 5; }
     }
+    if (window.innerWidth <= 768) {
+      d.animation = false;
+    }
   }
 
   applyChartDefaults();

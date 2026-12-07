@@ -16,8 +16,27 @@
 (function () {
   'use strict';
 
-  var worker = null, workerBroken = false, seq = 0;
+  var worker = null, workerBroken = false, workerVerified = false, seq = 0;
   var pending = {};
+  var xlsxPromise = null;
+
+  function ensureXLSX() {
+    if (typeof window.XLSX !== 'undefined') return Promise.resolve(window.XLSX);
+    if (xlsxPromise) return xlsxPromise;
+    xlsxPromise = new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = 'xlsx.full.min.js';
+      s.async = true;
+      s.onload = function () {
+        if (typeof window.XLSX !== 'undefined') resolve(window.XLSX);
+        else { xlsxPromise = null; reject(new Error('Excel library failed to initialize')); }
+      };
+      s.onerror = function () { xlsxPromise = null; reject(new Error('Could not load Excel library')); };
+      (document.head || document.documentElement).appendChild(s);
+    });
+    return xlsxPromise;
+  }
+  window.ensureXLSX = ensureXLSX;
 
   function getWorker() {
     if (worker || workerBroken) return worker;
@@ -31,7 +50,8 @@
         worker = null;
         Object.keys(pending).forEach(function (id) {
           var p = pending[id]; delete pending[id];
-          readOnPage(p.buf).then(p.resolve, p.reject);
+          if (p.buf) readOnPage(p.buf, p.opts).then(p.resolve, p.reject);
+          else p.reject(new Error((e && e.message) || 'Workbook worker crashed while reading file'));
         });
       };
     } catch (e) {
@@ -60,6 +80,8 @@
     var m = e.data, p = pending[m.id];
     if (!p) return;
     if (m.type === 'names') {
+      workerVerified = true;
+      p.buf = null; // worker is alive; free the fallback buffer copy immediately
       p.sheets = m.sheets;
       m.sheets.forEach(function (s) { p.rows[s.name] = []; });
     } else if (m.type === 'rows') {
@@ -98,47 +120,84 @@
     return '';
   }
   function key(v) { return String(v == null ? '' : v).trim().toUpperCase(); }
-  function readOnPage(buf) {
-    return new Promise(function (resolve, reject) {
-      setTimeout(function () {
-        try {
-          var wb = XLSX.read(new Uint8Array(buf), { type: 'array' });
-          var sheets = wb.SheetNames.map(function (n) { return { name: n, kind: classify(n) }; });
-          var rows = {};
-          sheets.forEach(function (s) {
-            var ws = wb.Sheets[s.name];
-            if (s.kind.indexOf('tank_') !== 0) { rows[s.name] = XLSX.utils.sheet_to_json(ws, { header: 1 }); return; }
-            var cfg = KEYS[s.kind];
-            rows[s.name] = XLSX.utils.sheet_to_json(ws, { defval: null, raw: true }).map(function (src) {
-              var r = {};
-              for (var k in src) r[String(k).trim()] = src[k];
-              r._ro = key(pickVal(r, cfg.ro)).replace(/\.0+$/, '');
-              r._product = key(pickVal(r, cfg.product));
-              if (cfg.tank) r._tank = key(pickVal(r, cfg.tank)).replace(/\.0+$/, '');
-              return r;
-            }).filter(function (r) { return /^\d{3,10}$/.test(r._ro); });
-          });
-          resolve(result(sheets, rows));
-        } catch (e) { reject(e); }
-      }, 0);
+  function fixDates(row) {
+    Object.keys(row).forEach(function (k) {
+      var v = row[k];
+      if (typeof v !== 'number') return;
+      if (/time$/i.test(k) && v >= 0 && v < 1) row[k] = XLSX.SSF.format('hh:mm:ss', v);
+      else if (/(date|updated)/i.test(k) && v > 20000 && v < 80000) row[k] = XLSX.SSF.format('yyyy-mm-dd', v);
+    });
+  }
+  function readOnPage(buf, opts) {
+    opts = opts || {};
+    var mode = opts.sheetsMode || 'all';
+    return ensureXLSX().then(function () {
+      return new Promise(function (resolve, reject) {
+        setTimeout(function () {
+          try {
+            var u8 = new Uint8Array(buf);
+            var names = XLSX.read(u8, { type: 'array', bookSheets: true }).SheetNames;
+            var sheets = names.map(function (n) { return { name: n, kind: classify(n) }; });
+            var want = sheets.filter(function (s) {
+              var isTank = s.kind.indexOf('tank_') === 0;
+              if (mode === 'stage1') return !isTank;
+              if (mode === 'stage2') return isTank;
+              return true;
+            });
+            var rows = {};
+            if (want.length) {
+              var wb = XLSX.read(u8, {
+                type: 'array',
+                dense: true,
+                sheets: want.map(function (s) { return s.name; }),
+                cellFormula: false,
+                cellHTML: false,
+                cellStyles: false
+              });
+              want.forEach(function (s) {
+                var ws = wb.Sheets[s.name];
+                if (!ws) { rows[s.name] = []; return; }
+                if (s.kind.indexOf('tank_') !== 0) { rows[s.name] = XLSX.utils.sheet_to_json(ws, { header: 1 }); }
+                else {
+                  var cfg = KEYS[s.kind];
+                  rows[s.name] = XLSX.utils.sheet_to_json(ws, { defval: null, raw: true }).map(function (src) {
+                    var r = {};
+                    for (var k in src) {
+                      var val = src[k];
+                      if (val !== null && val !== undefined) r[String(k).trim()] = val;
+                    }
+                    r._ro = key(pickVal(r, cfg.ro)).replace(/\.0+$/, '');
+                    r._product = key(pickVal(r, cfg.product));
+                    if (cfg.tank) r._tank = key(pickVal(r, cfg.tank)).replace(/\.0+$/, '');
+                    fixDates(r);
+                    return r;
+                  }).filter(function (r) { return /^\d{3,10}$/.test(r._ro); });
+                }
+                if (wb.Sheets) wb.Sheets[s.name] = null;
+              });
+            }
+            var res = result(sheets, rows);
+            if (opts.onStage1 && mode !== 'stage2') { try { opts.onStage1(res); } catch (e) { console.error(e); } }
+            resolve(res);
+          } catch (e) { reject(e); }
+        }, 0);
+      });
     });
   }
 
   /**
-   * read(buf, { onStage1(book) }) — onStage1 fires as soon as the small sheets
-   * (uptime / mapping / history) are ready; the promise resolves when the tank
-   * sheets are read too.
+   * read(buf, { onStage1(book), sheetsMode: 'all' | 'stage1' | 'stage2' })
    */
   function read(buf, opts) {
     opts = opts || {};
     var w = getWorker();
-    if (!w) return readOnPage(buf);
+    if (!w) return readOnPage(buf, opts);
     return new Promise(function (resolve, reject) {
       var id = ++seq;
-      // keep a copy for the fallback path; the worker gets its own (transferred) copy
-      var copy = buf.slice(0);
-      pending[id] = { resolve: resolve, reject: reject, rows: {}, sheets: null, buf: copy, onStage1: opts.onStage1 };
-      w.postMessage({ id: id, buf: buf }, [buf]);
+      // Keep a fallback copy only until the worker proves it loaded cleanly once
+      var copy = workerVerified ? null : buf.slice(0);
+      pending[id] = { resolve: resolve, reject: reject, rows: {}, sheets: null, buf: copy, opts: opts, onStage1: opts.onStage1 };
+      w.postMessage({ id: id, buf: buf, mode: opts.sheetsMode || 'all', splitStage: !!opts.onStage1 }, [buf]);
     });
   }
 
@@ -170,5 +229,5 @@
     return out;
   }
 
-  window.WorkbookReader = { read: read, fingerprint: fingerprint, aoaToObjects: aoaToObjects };
+  window.WorkbookReader = { read: read, fingerprint: fingerprint, aoaToObjects: aoaToObjects, ensureXLSX: ensureXLSX };
 })();

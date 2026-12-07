@@ -57,19 +57,25 @@ let mapFilteredList = [];
 
 // Initialize application on load
 window.addEventListener('DOMContentLoaded', async () => {
-  // Register PWA Service Worker with auto-update / reload logic
+  // Register PWA Service Worker with auto-update only when upgrading an existing worker
   if ('serviceWorker' in navigator) {
+    const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('./sw.js')
       .then(reg => {
         console.log('Service Worker registered', reg);
         reg.update();
       })
       .catch(err => console.log('Service Worker registration failed', err));
-      
+
     let refreshing = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!refreshing) {
-        refreshing = true;
+      // First-time install triggers clients.claim(); do not force-reload an active first load
+      if (!hadController || refreshing) return;
+      refreshing = true;
+      const busy = window.__sheetSync && window.__sheetSync.busy;
+      if (busy && typeof busy.finally === 'function') {
+        busy.finally(() => window.location.reload());
+      } else {
         window.location.reload();
       }
     });
@@ -169,10 +175,12 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
   };
 
-  // Startup: show the copy saved on this device straight away, then refresh from Google
+  // Startup: show the copy saved on this device straight away, then refresh from Google after first paint
   const shownFromCache = await window.loadFromSheetCache();
   if (shownFromCache) {
-    window.syncGoogleSheet(true).catch(err => console.warn('Background Google Sheet refresh failed; showing the saved copy.', err));
+    setTimeout(() => {
+      window.syncGoogleSheet(true).catch(err => console.warn('Background Google Sheet refresh failed; showing the saved copy.', err));
+    }, 700);
   } else {
     try {
       await window.syncGoogleSheet(true); // first run on this device
@@ -233,16 +241,31 @@ function initTabs() {
 
 // Load EO-SO Mapping
 async function loadMappings() {
+  let cachedJson = '';
   try {
-    const response = await fetch('mapping.json');
-    if (response.ok) {
-      defaultMappings = await response.json();
+    cachedJson = localStorage.getItem('bpcl_default_mappings_v1') || '';
+    if (cachedJson) defaultMappings = JSON.parse(cachedJson);
+  } catch (e) { cachedJson = ''; }
+
+  const fetchLatest = async () => {
+    try {
+      const response = await fetch('mapping.json');
+      if (!response.ok) return false;
+      const text = await response.text();
+      if (!text || text === cachedJson) return false;
+      defaultMappings = JSON.parse(text);
+      try { localStorage.setItem('bpcl_default_mappings_v1', text); } catch (er) { /* quota */ }
+      refreshActiveMappings();
+      if (document.getElementById('tab-mapping')?.classList.contains('active')) renderMappingsTable();
+      else if (window.__dirtyTabs) window.__dirtyTabs['tab-mapping'] = true;
+      return true;
+    } catch (e) {
+      console.warn("Could not load mapping.json, using fallback mappings", e);
+      return false;
     }
-  } catch (e) {
-    console.warn("Could not load mapping.json, using fallback empty mappings", e);
-  }
-  
-  // Load custom mappings from localstorage
+  };
+
+  // Load custom mappings from localStorage immediately
   try {
     const savedCustom = localStorage.getItem('bpcl_custom_mappings');
     if (savedCustom) {
@@ -251,9 +274,20 @@ async function loadMappings() {
   } catch (e) {
     console.error("Error reading custom mappings from localStorage", e);
   }
-  
+
   refreshActiveMappings();
-  renderMappingsTable();
+  if (window.__dirtyTabs) window.__dirtyTabs['tab-mapping'] = true;
+
+  if (cachedJson) {
+    // Revalidate in background without delaying cached dashboard startup on mobile
+    setTimeout(() => {
+      fetchLatest().then(changed => {
+        if (changed && window.rawDataRows && window.rawDataRows.length) recalculateAndRefresh();
+      });
+    }, 1500);
+  } else {
+    await fetchLatest();
+  }
 }
 
 function refreshActiveMappings() {
@@ -539,7 +573,8 @@ function recalculateAndRefresh() {
       'tab-day-monitoring': true,
       'tab-outlets-status': true,
       'tab-new-logic': true,
-      'tab-territory-performance': true
+      'tab-territory-performance': true,
+      'tab-mapping': true
     };
     window.ensureTabRendered(activeTabId);
 
@@ -572,6 +607,8 @@ window.ensureTabRendered = function(tabId, fromNav) {
     renderSOTable();
   } else if (tabId === 'tab-vendor-summary') {
     renderVendorTable();
+  } else if (tabId === 'tab-mapping') {
+    renderMappingsTable();
   } else if (!fromNav) {
     if (tabId === 'tab-ro-explorer') {
       populateFilters();
@@ -595,14 +632,15 @@ window.handleUploadedFile = function(file) {
   const reader = new FileReader();
   reader.onload = async (e) => {
     try {
-      // Read the workbook in the background (no page freeze)
-      const book = await WorkbookReader.read(e.target.result);
+      // Read Stage 1 in the background worker; heavy Tank Stock sheets load only when Tank Stock tab opens
+      const book = await WorkbookReader.read(e.target.result, { sheetsMode: 'stage1' });
       const mapAoa = book.byKind('mapping');
       if (mapAoa) parseMappingsFromSheet(mapAoa);
       const rawDataSheetName = pickUptimeSheet(book);
       const parsedData = rawDataSheetName ? book.rows[rawDataSheetName] : [];
-      if (window.TankStock && (book.byKind('tank_latest') || book.byKind('tank_hourly'))) {
-        window.TankStock.ingestSheets({ latest: book.byKind('tank_latest'), hourly: book.byKind('tank_hourly'), onboarded: book.byKind('tank_onboarded') });
+      const hasTankSheets = book.sheets.some(s => s.kind && s.kind.indexOf('tank_') === 0);
+      if (window.TankStock && window.TankStock.setDeferredSource) {
+        window.TankStock.setDeferredSource({ kind: 'file', file: file, fp: null, found: hasTankSheets, at: Date.now() });
       }
 
       // Cache raw sheet JSON objects for New Logic Dashboard
@@ -647,9 +685,10 @@ window.handleUploadedFile = function(file) {
 
 function handleMappingsImportFile(file) {
   const reader = new FileReader();
-  reader.onload = (e) => {
+  reader.onload = async (e) => {
     const data = new Uint8Array(e.target.result);
     try {
+      if (typeof XLSX === 'undefined' && window.ensureXLSX) await window.ensureXLSX();
       const workbook = XLSX.read(data, { type: 'array' });
       const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
       parseMappingsFromSheet(firstSheet);
@@ -2311,7 +2350,19 @@ function exportToCSV(dataList, filename, isSalesArea = false, isRODetails = fals
 }
 
 // Samples loader (for verification / testing demo)
-function loadSampleData() {
+async function loadSampleData() {
+  if (!window.BPCL_SAMPLE_DATA) {
+    try {
+      await new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'sample_data.js';
+        s.async = true;
+        s.onload = resolve;
+        s.onerror = reject;
+        (document.head || document.documentElement).appendChild(s);
+      });
+    } catch (e) { /* fall through to error toast below */ }
+  }
   // Let's generate synthetic but structurally realistic data representing the spreadsheet
   // We can also fetch data.xlsx via AJAX and parse it if the user wants, but generating a sample locally is direct.
   // Wait! Since we have the workbook `data.xlsx` downloaded locally, we can just fetch it!
@@ -4287,7 +4338,7 @@ async function importHistoryArchive(aoa) {
   if (!DB.db) await DB.open();
   const existingIds = DB.getAllIds ? await DB.getAllIds() : (await DB.getAllRecords()).map(r => r.id);
   const existing = new Set(existingIds);
-  let added = 0;
+  const batch = [];
   for (const row of rows) {
     const idVal = parseInt(row.ID || row.id || row.Timestamp || row.timestamp);
     if (isNaN(idVal) || existing.has(idVal)) continue; // never overwrite a full local snapshot
@@ -4295,7 +4346,7 @@ async function importHistoryArchive(aoa) {
     try { metricsVal = typeof row.MetricsJSON === 'string' ? JSON.parse(row.MetricsJSON) : (row.MetricsJSON || {}); } catch (e) { /* ignore */ }
     try { statusMapVal = typeof row.StatusMapJSON === 'string' ? JSON.parse(row.StatusMapJSON) : (row.StatusMapJSON || {}); } catch (e) { /* ignore */ }
     const rawDataList = Object.keys(statusMapVal).map(roid => ({ roid, status: statusMapVal[roid] }));
-    await DB.saveRecord({
+    batch.push({
       id: idVal, timestamp: idVal,
       date: String(row.Date || row.date || ''),
       time: String(row.Time || row.time || ''),
@@ -4303,9 +4354,14 @@ async function importHistoryArchive(aoa) {
       metrics: metricsVal, rawData: rawDataList,
       googleDriveFileId: String(row.GoogleDriveFileId || row.googledrivefileid || '')
     });
-    added++;
   }
-  return added;
+  if (!batch.length) return 0;
+  if (typeof DB.saveRecordsBatch === 'function') {
+    await DB.saveRecordsBatch(batch);
+  } else {
+    for (const rec of batch) await DB.saveRecord(rec);
+  }
+  return batch.length;
 }
 
 function rowsFingerprint(rows) {
@@ -4359,26 +4415,12 @@ async function fetchSheetStamp() {
 
 /** Shared pipeline: workbook bytes → every menu. Used for live sync and for the saved copy. */
 async function processSheetWorkbook(arrayBuffer, fp, ctx) {
-  // Two-stage read: uptime first (fast), tank sheets afterwards in the background
-  let firstReady;
-  const first = new Promise(r => { firstReady = r; });
-  const all = WorkbookReader.read(arrayBuffer, { onStage1: b => firstReady(b) });
-  const book = await Promise.race([first, all]);
-  if (window.TankStock) window.TankStock.markLoading();
+  // Parse only Stage 1 (uptime / mapping / history / meta); Tank Stock sheets load lazily when opened
+  const book = await WorkbookReader.read(arrayBuffer, { sheetsMode: 'stage1' });
+  const hasTankSheets = book.sheets.some(s => s.kind && s.kind.indexOf('tank_') === 0);
 
   const mapAoa = book.byKind('mapping');
   if (mapAoa) parseMappingsFromSheet(mapAoa);
-
-  // History archive: only re-import when that tab actually changed
-  const histAoa = book.byKind('history');
-  if (histAoa && histAoa.length > 1) {
-    const last = histAoa[histAoa.length - 1] || [];
-    const sig = histAoa.length + ':' + String(last[0] ?? '') + ':' + String(last[1] ?? '');
-    if (localStorage.getItem('bpcl_hist_sig') !== sig) {
-      try { await importHistoryArchive(histAoa); localStorage.setItem('bpcl_hist_sig', sig); }
-      catch (e) { console.error('HistoryArchive import failed', e); }
-    }
-  }
 
   const uptimeName = pickUptimeSheet(book);
   const parsedData = uptimeName ? book.rows[uptimeName] : null;
@@ -4393,18 +4435,17 @@ async function processSheetWorkbook(arrayBuffer, fp, ctx) {
 
   window.__sheetSync.fp = fp;
   window.__sheetSync.at = Date.now();
+  window.__sheetSync.tankFound = hasTankSheets;
 
-  all.then(full => {
-    const tank = { latest: full.byKind('tank_latest'), hourly: full.byKind('tank_hourly'), onboarded: full.byKind('tank_onboarded') };
-    window.__sheetSync.tankFound = !!(tank.latest || tank.hourly || tank.onboarded);
-    if (window.TankStock) {
-      window.TankStock.ingestSheets(tank);
-      window.TankStock.markSynced(window.__sheetSync.at, window.__sheetSync.tankFound);
-    }
-  }).catch(err => {
-    console.error('Tank sheets could not be read', err);
-    if (window.TankStock) window.TankStock.markSyncError(err.message);
-  });
+  if (window.TankStock && window.TankStock.setDeferredSource) {
+    window.TankStock.setDeferredSource({
+      kind: (ctx && ctx.fromFile) ? 'file' : 'sheetcache',
+      file: (ctx && ctx.fromFile) || null,
+      fp: fp,
+      found: hasTankSheets,
+      at: window.__sheetSync.at
+    });
+  }
 
   document.getElementById('upload-landing-view').style.display = 'none';
   document.getElementById('dashboard-active-view').style.display = 'flex';
@@ -4412,6 +4453,20 @@ async function processSheetWorkbook(arrayBuffer, fp, ctx) {
   if (meta) { meta.textContent = `Loaded: Google Sheet${ctx.fromCache ? ' (saved copy, updating…)' : ' Live Sync'} (${rawDataRows.length} rows)`; meta.style.display = 'block'; }
   const btnSync = document.getElementById('btn-sync-sheet');
   if (btnSync) btnSync.style.display = 'inline-flex';
+
+  // Import HistoryArchive in background so initial screen render is never delayed
+  const histAoa = book.byKind('history');
+  if (histAoa && histAoa.length > 1) {
+    const last = histAoa[histAoa.length - 1] || [];
+    const sig = histAoa.length + ':' + String(last[0] ?? '') + ':' + String(last[1] ?? '');
+    if (localStorage.getItem('bpcl_hist_sig') !== sig) {
+      setTimeout(() => {
+        importHistoryArchive(histAoa).then(() => {
+          try { localStorage.setItem('bpcl_hist_sig', sig); } catch (e) { /* ignore */ }
+        }).catch(e => console.error('HistoryArchive import failed', e));
+      }, 250);
+    }
+  }
 
   if (ctx.fromCache) return;
 
@@ -4449,7 +4504,9 @@ window.loadFromSheetCache = async function () {
   if (!c || !c.buf || !c.buf.byteLength) return false;
   try {
     window.__sheetSync.stamp = c.stamp || null;
-    await processSheetWorkbook(c.buf.slice(0), c.fp, { fromCache: true });
+    const buf = c.buf;
+    c.buf = null;
+    await processSheetWorkbook(buf, c.fp, { fromCache: true });
     console.log(`[SheetCache] opened saved copy from ${new Date(c.at).toLocaleString()}`);
     return true;
   } catch (e) {

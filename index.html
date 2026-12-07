@@ -10,10 +10,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   
-  <!-- Locally hosted JS Libraries for offline capability -->
-  <script src="xlsx.full.min.js"></script>
-  <script src="chart.umd.min.js"></script>
-  <script src="ui-refresh.js"></script>
+  <!-- Charts/UI helpers loaded at end of body so mobile initial paint is never blocked (XLSX & sample data lazy-load on demand) -->
   
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="ui-refresh.css">
@@ -2581,7 +2578,8 @@
 
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
 
-  <script src="sample_data.js"></script>
+  <script src="chart.umd.min.js"></script>
+  <script src="ui-refresh.js"></script>
   <script src="day_monitoring_config.js"></script>
   <script src="data_freshness.js"></script>
   <script src="workbook_reader.js"></script>

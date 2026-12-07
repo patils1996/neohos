@@ -100,7 +100,7 @@
       }]
     };
     var opts = {
-      indexAxis: 'y', responsive: true, maintainAspectRatio: false, animation: { duration: 300 },
+      indexAxis: 'y', responsive: true, maintainAspectRatio: false, animation: window.innerWidth <= 768 ? false : { duration: 300 },
       layout: { padding: { right: 8 } },
       events: ['mousemove', 'mouseout', 'touchstart', 'touchmove'],      // tooltips only — no click action
       plugins: {

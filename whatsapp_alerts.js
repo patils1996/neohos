@@ -232,13 +232,17 @@
     const db = getDB();
     if (!db) return Drops;
     try { if (!db.db) await db.open(); } catch (e) { return Drops; }
+    const today = new Date();
+    const yStr = ymd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1));
     let records = [];
-    try { records = await db.getAllRecords(); } catch (e) { return Drops; }
+    try {
+      records = typeof db.getRecordsByDate === 'function'
+        ? await db.getRecordsByDate(yStr)
+        : (await db.getAllRecords()).filter(r => r && r.date === yStr);
+    } catch (e) { return Drops; }
     records = records.filter(r => r && Array.isArray(r.rawData) && r.rawData.length && !isMockRecord(r) && typeof r.rawData[0] === 'object' && !Array.isArray(r.rawData[0]));
     if (!records.length) return Drops;
 
-    const today = new Date();
-    const yStr = ymd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1));
     const yRecs = records.filter(r => r.date === yStr);
     let base = null, best = Infinity;
     yRecs.forEach(r => {
@@ -448,6 +452,9 @@
 
   // Contacts upload / template
   async function handleUpload(file) {
+    if (typeof XLSX === 'undefined' && window.ensureXLSX) {
+      try { await window.ensureXLSX(); } catch (e) { /* handled below */ }
+    }
     if (typeof XLSX === 'undefined') { toast('Excel library not loaded', 'error'); return; }
     const wb = XLSX.read(new Uint8Array(await file.arrayBuffer()), { type: 'array' });
     const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
@@ -489,7 +496,10 @@
     await computeDrops(); renderPanel(); refreshTableCells();
   }
 
-  function downloadTemplate() {
+  async function downloadTemplate() {
+    if (typeof XLSX === 'undefined' && window.ensureXLSX) {
+      try { await window.ensureXLSX(); } catch (e) { /* handled below */ }
+    }
     if (typeof XLSX === 'undefined') return;
     const mapping = window.activeMappings || {};
     const ros = (window.calculatedROs && window.calculatedROs.length) ? window.calculatedROs.map(r => [r.roid, r.outlet_name, r.sales_area, r.vendor]) : Object.entries(mapping).map(([k, v]) => [k, v.outlet_name, '', '']);

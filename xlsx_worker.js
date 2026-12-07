@@ -69,7 +69,10 @@ function tankObjects(ws, kind) {
   var out = [];
   for (var i = 0; i < src.length; i++) {
     var s = src[i], r = {};
-    for (var k in s) r[String(k).trim()] = s[k];
+    for (var k in s) {
+      var val = s[k];
+      if (val !== null && val !== undefined) r[String(k).trim()] = val;
+    }
     var ro = key(pick(r, cfg.ro)).replace(/\.0+$/, '');
     if (!/^\d{3,10}$/.test(ro)) continue; // skip Power BI footer notes / blank lines
     r._ro = ro;
@@ -87,34 +90,101 @@ function streamSheet(id, name, kind, ws) {
   for (var i = 0; i < rows.length; i += CHUNK) {
     self.postMessage({ id: id, type: 'rows', name: name, kind: kind, rows: rows.slice(i, i + CHUNK) });
   }
+  rows = null;
+}
+
+function readOpts(sheetNames) {
+  return {
+    type: 'array',
+    dense: true,
+    sheets: sheetNames,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false
+  };
 }
 
 self.onmessage = function (e) {
-  var id = e.data && e.data.id;
+  var data = e.data || {};
+  var id = data.id;
+  var mode = data.mode || 'all';       // 'stage1' | 'stage2' | 'all'
+  var splitStage = !!data.splitStage;
   try {
-    var u8 = new Uint8Array(e.data.buf);
-    // Sheet names only (fast), then read in two stages:
-    //  stage 1 — uptime / mapping / history sheets (small) → dashboard updates in ~1 s
-    //  stage 2 — tank sheets one by one (large hourly sheet last)
+    var u8 = new Uint8Array(data.buf);
+    data.buf = null;
+    // Read sheet list only (ZIP directory + workbook.xml, fast)
     var names = XLSX.read(u8, { type: 'array', bookSheets: true }).SheetNames;
     var sheets = names.map(function (n) { return { name: n, kind: classify(n) }; });
     self.postMessage({ id: id, type: 'names', sheets: sheets });
 
     var light = sheets.filter(function (s) { return s.kind.indexOf('tank_') !== 0; });
-    if (light.length) {
-      var wb1 = XLSX.read(u8, { type: 'array', dense: true, sheets: light.map(function (s) { return s.name; }) });
-      light.forEach(function (s) { streamSheet(id, s.name, s.kind, wb1.Sheets[s.name]); });
-      wb1 = null;
-    }
-    self.postMessage({ id: id, type: 'stage', stage: 1 });
-
     var order = { tank_latest: 0, tank_onboarded: 1, tank_hourly: 2 };
-    sheets.filter(function (s) { return s.kind.indexOf('tank_') === 0; })
-      .sort(function (a, b) { return order[a.kind] - order[b.kind]; })
-      .forEach(function (s) {
-        var wb = XLSX.read(u8, { type: 'array', dense: true, sheets: [s.name] });
-        streamSheet(id, s.name, s.kind, wb.Sheets[s.name]);
+    var tanks = sheets.filter(function (s) { return s.kind.indexOf('tank_') === 0; })
+      .sort(function (a, b) { return order[a.kind] - order[b.kind]; });
+
+    if (mode === 'stage1') {
+      if (light.length) {
+        var wb1 = XLSX.read(u8, readOpts(light.map(function (s) { return s.name; })));
+        light.forEach(function (s) {
+          streamSheet(id, s.name, s.kind, wb1.Sheets[s.name]);
+          if (wb1.Sheets) wb1.Sheets[s.name] = null;
+        });
+        wb1 = null;
+      }
+      u8 = null;
+      self.postMessage({ id: id, type: 'stage', stage: 1 });
+      self.postMessage({ id: id, type: 'done' });
+      return;
+    }
+
+    if (mode === 'stage2') {
+      if (tanks.length) {
+        var wbT = XLSX.read(u8, readOpts(tanks.map(function (s) { return s.name; })));
+        tanks.forEach(function (s) {
+          streamSheet(id, s.name, s.kind, wbT.Sheets[s.name]);
+          if (wbT.Sheets) wbT.Sheets[s.name] = null;
+        });
+        wbT = null;
+      }
+      u8 = null;
+      self.postMessage({ id: id, type: 'done' });
+      return;
+    }
+
+    // mode === 'all'
+    if (splitStage) {
+      if (light.length) {
+        var wbL = XLSX.read(u8, readOpts(light.map(function (s) { return s.name; })));
+        light.forEach(function (s) {
+          streamSheet(id, s.name, s.kind, wbL.Sheets[s.name]);
+          if (wbL.Sheets) wbL.Sheets[s.name] = null;
+        });
+        wbL = null;
+      }
+      self.postMessage({ id: id, type: 'stage', stage: 1 });
+      if (tanks.length) {
+        var wbS2 = XLSX.read(u8, readOpts(tanks.map(function (s) { return s.name; })));
+        tanks.forEach(function (s) {
+          streamSheet(id, s.name, s.kind, wbS2.Sheets[s.name]);
+          if (wbS2.Sheets) wbS2.Sheets[s.name] = null;
+        });
+        wbS2 = null;
+      }
+    } else {
+      var wantNames = light.concat(tanks).map(function (s) { return s.name; });
+      var wbAll = wantNames.length ? XLSX.read(u8, readOpts(wantNames)) : { Sheets: {} };
+      light.forEach(function (s) {
+        streamSheet(id, s.name, s.kind, wbAll.Sheets[s.name]);
+        if (wbAll.Sheets) wbAll.Sheets[s.name] = null;
       });
+      self.postMessage({ id: id, type: 'stage', stage: 1 });
+      tanks.forEach(function (s) {
+        streamSheet(id, s.name, s.kind, wbAll.Sheets[s.name]);
+        if (wbAll.Sheets) wbAll.Sheets[s.name] = null;
+      });
+      wbAll = null;
+    }
+    u8 = null;
     self.postMessage({ id: id, type: 'done' });
   } catch (err) {
     self.postMessage({ id: id, type: 'error', message: (err && err.message) || String(err) });

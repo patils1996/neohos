@@ -79,6 +79,47 @@ const DB = {
     });
   },
 
+  saveRecordsBatch(records) {
+    if (!records || !records.length) return Promise.resolve(0);
+    this.invalidate();
+    return new Promise((resolve, reject) => {
+      if (!this.db) return reject(new Error("Database not open"));
+      const tx = this.db.transaction('history', 'readwrite');
+      const store = tx.objectStore('history');
+      for (let i = 0; i < records.length; i++) store.put(records[i]);
+      tx.oncomplete = () => resolve(records.length);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Batch write aborted'));
+    });
+  },
+
+  getRecordsByDate(dateStr) {
+    if (this._cache) {
+      return Promise.resolve(this._cache.filter(r => r && r.date === dateStr));
+    }
+    return new Promise((resolve, reject) => {
+      if (!this.db || !dateStr) return resolve([]);
+      const tx = this.db.transaction('history', 'readonly');
+      const index = tx.objectStore('history').index('date');
+      const req = index.openCursor(IDBKeyRange.only(String(dateStr)));
+      const list = [];
+      req.onsuccess = e => {
+        const cursor = e.target.result;
+        if (cursor) {
+          const v = cursor.value;
+          if (v && v.fileBlob && typeof v.fileBlob.size === 'number') {
+            v.fileBlob = { size: v.fileBlob.size, type: v.fileBlob.type || '' };
+          }
+          if (v) list.push(v);
+          cursor.continue();
+        } else {
+          resolve(list);
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
+
   getRecord(id) {
     if (this._cache) {
       const hit = this._cache.find(r => r && r.id === id);
@@ -167,7 +208,11 @@ const DB = {
       req.onsuccess = e => {
         const cursor = e.target.result;
         if (cursor) {
-          fn(cursor.value);
+          const v = cursor.value;
+          if (v && v.fileBlob && typeof v.fileBlob.size === 'number') {
+            v.fileBlob = { size: v.fileBlob.size, type: v.fileBlob.type || '' };
+          }
+          fn(v);
           cursor.continue();
         } else {
           resolve();
@@ -240,6 +285,7 @@ const DB = {
     });
   }
 };
+window.DB = DB;
 
 // Local Folder Archiving Setup
 let archiveDirectoryHandle = null;
@@ -360,15 +406,15 @@ document.getElementById('btn-confirm-upload-save').addEventListener('click', asy
   const reader = new FileReader();
   reader.onload = async (e) => {
     try {
-      // Read the workbook in the background (no page freeze)
-      const book = await WorkbookReader.read(e.target.result);
+      // Read Stage 1 off the main thread; defer heavy Tank Stock sheets until Tank Stock tab is opened
+      const book = await WorkbookReader.read(e.target.result, { sheetsMode: 'stage1' });
       const mapAoa = book.byKind('mapping');
       if (mapAoa) parseMappingsFromSheet(mapAoa);
       const rawDataSheetName = pickUptimeSheet(book);
       const parsedData = rawDataSheetName ? book.rows[rawDataSheetName] : [];
-      // A workbook that also carries the tank sheets feeds RO-Wise Tank Stock too
-      if (window.TankStock && (book.byKind('tank_latest') || book.byKind('tank_hourly'))) {
-        window.TankStock.ingestSheets({ latest: book.byKind('tank_latest'), hourly: book.byKind('tank_hourly'), onboarded: book.byKind('tank_onboarded') });
+      const hasTankSheets = book.sheets.some(s => s.kind && s.kind.indexOf('tank_') === 0);
+      if (window.TankStock && window.TankStock.setDeferredSource) {
+        window.TankStock.setDeferredSource({ kind: 'file', file: file, fp: null, found: hasTankSheets, at: Date.now() });
       }
       
       if (parsedData.length < 3) {

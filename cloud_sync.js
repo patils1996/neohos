@@ -696,19 +696,26 @@
         var want = idx.days.filter(function (d) { return d[0] >= cutoff && String(HS.days[d[0]] || '') !== String(d[2]); })
           .map(function (d) { return d[0]; }).sort().reverse(); // newest first
         Hst.total = want.length; Hst.done = 0;
+        var isMob = (typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 4) || (typeof window !== 'undefined' && window.innerWidth <= 768);
+        var batchSize = isMob ? 2 : 5;
         var changed = 0;
         while (want.length) {
-          var batch = want.splice(0, 6);
+          var batch = want.splice(0, batchSize);
           var res = await fetchDays(batch);
           (res.more || []).forEach(function (d) { if (want.indexOf(d) === -1) want.unshift(d); });
           for (var date in res.days) {
             var day = res.days[date];
+            delete res.days[date];
             if (!day || !day.json) continue;
+            var upd = day.upd;
             var recs = recordsFromDay(date, JSON.parse(day.json));
+            day = null;
             await mergeDayIntoDB(db, date, recs);
-            HS.days[date] = day.upd;
+            recs = null;
+            HS.days[date] = upd;
             Hst.done++; changed++;
             saveHS();
+            await new Promise(function (r) { setTimeout(r, 30); });
           }
           if (changed) { db.invalidate(); notifyPages(false); }
         }
@@ -747,13 +754,21 @@
     try {
       var db = await dbReady();
       if (!db) return;
-      var recs = await db.getAllRecords();
       var since = Number(HS.backfill || 0);
-      var list = recs.filter(function (r) {
+      var isEligible = function (r) {
         if (!r || r.cloud || !Array.isArray(r.rawData) || !r.rawData.length || r.rawData[0].onb_mpd === undefined) return false;
         if (r.fileBlob && r.fileBlob.size < 200 && /^Belgaum_Territory_RawData_/.test(r.filename || '')) return false; // demo data
         return effTime(r) > since;
-      }).sort(function (a, b) { return effTime(a) - effTime(b); });
+      };
+      var list = [];
+      if (typeof db.forEachRecord === 'function') {
+        await db.forEachRecord(function (r) {
+          if (isEligible(r)) list.push({ rawData: r.rawData, timestamp: r.timestamp, dataAt: r.dataAt, fileBlob: r.fileBlob });
+        });
+      } else {
+        list = (await db.getAllRecords()).filter(isEligible);
+      }
+      list.sort(function (a, b) { return effTime(a) - effTime(b); });
 
       // 10 PM captures from the Comparison page
       var caps = null;
@@ -828,6 +843,9 @@
     if (!configured()) return;
     poll(true).then(function () { startPolling(); });
     setTimeout(async function () {
+      if (window.__sheetSync && window.__sheetSync.busy) {
+        try { await window.__sheetSync.busy; } catch (e) { /* ignore */ }
+      }
       await loadHistOutbox();
       flushHistory();
       syncHistory(false);

@@ -558,6 +558,7 @@
     const reader = new FileReader();
     reader.onload = async function(e) {
       try {
+        if (typeof XLSX === 'undefined' && window.ensureXLSX) await window.ensureXLSX();
         const data = new Uint8Array(e.target.result);
         const workbook = XLSX.read(data, { type: 'array' });
         if (!workbook || !workbook.SheetNames || workbook.SheetNames.length === 0) {

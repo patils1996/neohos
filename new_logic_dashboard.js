@@ -343,6 +343,9 @@
 
   async function handleFileUpload(file) {
     if (!file) return;
+    if (typeof XLSX === 'undefined' && window.ensureXLSX) {
+      try { await window.ensureXLSX(); } catch (e) { /* handled below */ }
+    }
     if (typeof XLSX === 'undefined') {
       if ($('status')) $('status').innerHTML = '<span class="mis-error">Excel library did not load. Check internet and reload the page.</span>';
       return;

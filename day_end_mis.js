@@ -861,9 +861,12 @@
     return 'Automation_DayEnd_MIS_Belgaum_' + R.snap.date + (t ? '_' + t : '') + (scope ? '_' + scope : '') + '.xlsx';
   }
 
-  function makeWorkbook() {
+  async function makeWorkbook() {
     var R = S.report;
     if (!R) { toast('Nothing to export yet', 'error'); return null; }
+    if (typeof XLSX === 'undefined' && window.ensureXLSX) {
+      try { await window.ensureXLSX(); } catch (e) { /* handled below */ }
+    }
     if (typeof XLSX === 'undefined') { toast('Excel library failed to load. Reload the page.', 'error'); return null; }
     var sheets = selectedSheets();
     if (!Object.keys(sheets).some(function (k) { return sheets[k]; })) { toast('Tick at least one sheet to export', 'error'); return null; }
@@ -879,8 +882,8 @@
     setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 1500);
   }
 
-  function exportExcel() {
-    var wb = makeWorkbook();
+  async function exportExcel() {
+    var wb = await makeWorkbook();
     if (!wb) return;
     var name = fileName(S.report);
     try {
@@ -895,7 +898,7 @@
   }
 
   async function shareExcel() {
-    var wb = makeWorkbook();
+    var wb = await makeWorkbook();
     if (!wb) return;
     var name = fileName(S.report);
     var out = XLSX.write(wb, { bookType: 'xlsx', type: 'array', compression: true });
