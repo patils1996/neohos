@@ -41,7 +41,7 @@
     try {
       var p = String(window.location.protocol || '').toLowerCase();
       var h = String(window.location.hostname || '').toLowerCase();
-      return p === 'file:' || h === 'patils1996.github.io' || h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+      return p === 'file:' || h === 'patils1996.github.io' || h === 'bpclautomation.in' || h === 'www.bpclautomation.in' || h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
     } catch (e) { return false; }
   }
   function configured() { if (!authorizedOrigin()) return false; var c = cfg(); return !!(c.url && c.url !== 'CHANGE_ME' && c.key && c.key !== 'CHANGE_THIS_KEY'); }

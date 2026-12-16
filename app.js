@@ -60,7 +60,7 @@ function isAuthorizedOrigin() {
     const proto = String(window.location.protocol || '').toLowerCase();
     const host = String(window.location.hostname || '').toLowerCase();
     if (proto === 'file:') return true;
-    return host === 'patils1996.github.io' || host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    return host === 'patils1996.github.io' || host === 'bpclautomation.in' || host === 'www.bpclautomation.in' || host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
   } catch (e) { return false; }
 }
 window.__isAuthorizedOrigin = isAuthorizedOrigin;
