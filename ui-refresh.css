@@ -713,6 +713,30 @@ textarea.form-control { height: auto; padding: 10px 12px !important; }
   border-bottom: 1px solid var(--line-1) !important;
 }
 .modal-header h3 { font-size: 1.05rem !important; font-weight: 700 !important; color: var(--ink-900) !important; }
+#kpi-details-modal .modal-container {
+  width: 95%;
+  max-width: 1280px;
+}
+#modal-data-table th,
+#modal-data-table td {
+  padding: 10px 10px !important;
+}
+.kpi-off-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #feeceb;
+  color: #b42318;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.kpi-off-zero {
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
 
 .toast {
   border-radius: 12px !important;

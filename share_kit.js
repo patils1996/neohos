@@ -129,7 +129,11 @@
     var out = ['*' + title + ' (' + list.length + ')*'];
     list.slice(0, limit || MAX_ROWS).forEach(function (r, i) {
       var up = r.uptime != null && isFinite(r.uptime) ? ' — ' + (r.uptime * 100).toFixed(0) + '%' : '';
-      out.push((i + 1) + '. ' + r.roid + ' ' + clean(r.outlet_name) + ' (' + (r.sales_area || '-') + ')' + up + (r.eo_name && r.eo_name !== 'Unmapped' ? ' · TE ' + r.eo_name : ''));
+      var offParts = [];
+      if (Number(r.off_mpd) > 0) offParts.push((Number.isInteger(Number(r.off_mpd)) ? Number(r.off_mpd) : Number(Number(r.off_mpd).toFixed(2))) + ' MPD');
+      if (Number(r.off_tnk) > 0) offParts.push((Number.isInteger(Number(r.off_tnk)) ? Number(r.off_tnk) : Number(Number(r.off_tnk).toFixed(2))) + ' ATG');
+      var offTxt = offParts.length ? ' · Off ' + offParts.join(', ') : '';
+      out.push((i + 1) + '. ' + r.roid + ' ' + clean(r.outlet_name) + ' (' + (r.sales_area || '-') + ')' + up + offTxt + (r.eo_name && r.eo_name !== 'Unmapped' ? ' · TE ' + r.eo_name : ''));
     });
     if (list.length > (limit || MAX_ROWS)) out.push('…and ' + (list.length - (limit || MAX_ROWS)) + ' more (see image / PDF)');
     return out;

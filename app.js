@@ -2354,21 +2354,32 @@ window.openKpiDetailsModal = function(type) {
   let headers = [];
   let title = '';
   
+  const fmtOff = (v) => {
+    const n = Math.max(0, Number(v) || 0);
+    return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
+  };
+  const offCell = (v) => {
+    const n = Math.max(0, Number(v) || 0);
+    return n > 0
+      ? `<span class="kpi-off-count">${fmtOff(n)}</span>`
+      : `<span class="kpi-off-zero">0</span>`;
+  };
+
   if (type === 'total') {
     title = 'Total Retail Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs;
   } else if (type === 'fully') {
     title = 'Fully Online Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs.filter(ro => ro.status === "Fully Online");
   } else if (type === 'partially') {
     title = 'Partially Online Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs.filter(ro => ro.status === "Partially Online");
   } else if (type === 'offline') {
     title = 'Offline Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs.filter(ro => ro.status === "Offline");
   } else if (type === 'mpd') {
     title = 'MPD Uptime Details (Onboarded)';
@@ -2392,7 +2403,7 @@ window.openKpiDetailsModal = function(type) {
     list = dashboardFilteredROs.slice().sort((a, b) => a.uptime - b.uptime); // copy: don't reorder the dashboard's own list
   } else if (type === 'autorsp') {
     title = 'Auto RSP Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs.filter(ro => ro.auto_rsp.toLowerCase() === "yes" || ro.auto_rsp === "Yes");
   }
   
@@ -2421,6 +2432,8 @@ window.openKpiDetailsModal = function(type) {
           ro.eo_name,
           ro.so_name,
           ro.auto_rsp,
+          offCell(ro.off_mpd),
+          offCell(ro.off_tnk),
           uptimeVal,
           `<span class="status-badge status-${ro.status.toLowerCase().replace(' ', '-')}">${ro.status}</span>`
         ];
@@ -2483,7 +2496,7 @@ window.downloadModalCSV = function() {
   if (activeModalType.startsWith('evcs_')) {
     headers = ["S.No", "Station Name", "BL Code", "OCPP ID", "Territory TE", "Power Rating", "City", "Type", "Status"];
   } else if (activeModalType === 'total' || activeModalType === 'fully' || activeModalType === 'partially' || activeModalType === 'offline' || activeModalType === 'autorsp') {
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Uptime %", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime %", "Status"];
   } else if (activeModalType === 'mpd') {
     headers = ["ROID", "Retail Outlet", "Sales Area", "Onbd MPD", "Online MPD", "Offline MPD", "MPD Uptime %"];
   } else if (activeModalType === 'tank') {
@@ -2509,6 +2522,10 @@ window.downloadModalCSV = function() {
         row.status
       ];
     } else if (activeModalType === 'total' || activeModalType === 'fully' || activeModalType === 'partially' || activeModalType === 'offline' || activeModalType === 'autorsp') {
+      const fmtOff = (v) => {
+        const n = Math.max(0, Number(v) || 0);
+        return Number.isInteger(n) ? n : Number(n.toFixed(2));
+      };
       rowVals = [
         row.roid,
         row.outlet_name,
@@ -2516,6 +2533,8 @@ window.downloadModalCSV = function() {
         row.eo_name,
         row.so_name,
         row.auto_rsp,
+        fmtOff(row.off_mpd),
+        fmtOff(row.off_tnk),
         (row.uptime * 100).toFixed(2) + "%",
         row.status
       ];
