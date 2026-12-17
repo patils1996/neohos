@@ -172,11 +172,63 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Snapshot store: captures + history-derived + live
+  // Snapshot store: captures + history-derived (lazy per-date) + live
   // ---------------------------------------------------------------------------
+  const INDEX_KEY = 'bpcl_comp_meta_v2';
+  const RECENT_DAYS = 21;
+  let fullBgTimer = null;
+
+  function scopeKey() {
+    return window.GlobalScope ? window.GlobalScope.get().slice().sort().join('|') : '';
+  }
+
+  function idsSignature(ids) {
+    if (!ids || !ids.length) return '0';
+    let sum = 0, xr = 0;
+    for (let i = 0; i < ids.length; i++) {
+      const n = Number(ids[i]) || 0;
+      sum = (sum + n) % 4294967291;
+      xr = (xr ^ (n & 0x7fffffff)) >>> 0;
+    }
+    return `${ids.length}:${sum}:${xr}`;
+  }
+
+  function pickMetaForDates(metaList) {
+    const byDate = {};
+    (metaList || []).forEach(rec => {
+      if (!rec || !rec.date || rec.hasRaw === false || rec.isMock) return;
+      (byDate[rec.date] = byDate[rec.date] || []).push(rec);
+    });
+    const out = {};
+    Object.keys(byDate).forEach(date => {
+      const list = byDate[date];
+      const target = new Date(`${date}T${String(EOD_HOUR).padStart(2, '0')}:00:00`).getTime();
+      const before = list.filter(r => r.timestamp <= target + 30 * 60000).sort((a, b) => b.timestamp - a.timestamp);
+      const after = list.filter(r => r.timestamp > target + 30 * 60000).sort((a, b) => a.timestamp - b.timestamp);
+      const pick = before[0] || after[0];
+      if (!pick) return;
+      const time = pick.time || hhmm(pick.timestamp);
+      const newest = list.reduce((a, b) => (b.timestamp > a.timestamp ? b : a));
+      out[date] = {
+        date,
+        display: displayDate(date),
+        time,
+        source: 'history',
+        label: pick.filename || 'Sync',
+        syncCount: list.length,
+        latestTime: newest.time || hhmm(newest.timestamp),
+        pickId: pick.id,
+        pickTs: pick.timestamp
+      };
+    });
+    return out;
+  }
+
   const Store = {
     captures: {},       // date -> snapshot (source capture/import)
-    derived: {},        // date -> snapshot (source history/live)
+    derivedMeta: {},    // date -> lightweight EOD index { date, time, source, label, syncCount, latestTime, pickId }
+    derived: {},        // date -> full snapshot (built lazily for compared dates only)
+    derivedScope: {},   // date -> { pickId, scope }
     loaded: false,
     historyStamp: 0,
 
@@ -222,36 +274,131 @@
         /^Belgaum_Territory_RawData_/.test(rec.filename || ''));
     },
 
-    // Derive one EOD snapshot per date from IndexedDB history records
-    async loadHistory() {
-      this.derived = {};
+    async loadHistory(forceRescan) {
+      this.derivedMeta = {};
+      if (fullBgTimer) { clearTimeout(fullBgTimer); fullBgTimer = null; }
+      const myStamp = ++this.historyStamp;
       const db = await this.open();
       if (!db) return;
-      let recs = [];
-      try { recs = await db.getAllRecords(); } catch (e) { console.warn(e); return; }
-      const byDate = {};
-      recs.forEach(rec => {
-        if (!rec || !rec.date || !Array.isArray(rec.rawData) || rec.rawData.length === 0) return;
-        if (this.isMockRecord(rec)) return; // ignore demo history seeded by trend.js
-        (byDate[rec.date] = byDate[rec.date] || []).push(rec);
+
+      try {
+        // Fast path 1: already cached in RAM by Trend or Outlet History
+        if (db._cache) {
+          const meta = db._cache.map(r => (typeof db._metaFromRecord === 'function')
+            ? db._metaFromRecord(r)
+            : { id: r.id, timestamp: r.timestamp, date: r.date, time: r.time, filename: r.filename, hasRaw: Array.isArray(r.rawData) && r.rawData.length > 0, isMock: this.isMockRecord(r) });
+          this.derivedMeta = pickMetaForDates(meta);
+          return;
+        }
+        if (db._metaCache && db._metaCache.length && db._metaCache[0].hasRaw !== undefined) {
+          this.derivedMeta = pickMetaForDates(db._metaCache);
+          return;
+        }
+
+        // Fast path 2: persisted key-verified metadata index (0 cursor reads over large records)
+        const ids = typeof db.getAllIds === 'function' ? await db.getAllIds() : null;
+        const sig = ids ? idsSignature(ids) : '';
+        if (sig && !forceRescan) {
+          try {
+            const cachedIdx = await db.get('config', INDEX_KEY);
+            if (this.historyStamp !== myStamp) return;
+            if (cachedIdx && cachedIdx.sig === sig && cachedIdx.byDate) {
+              this.derivedMeta = cachedIdx.byDate;
+              return;
+            }
+          } catch (e) { /* ignore cache miss */ }
+        }
+
+        // Fast path 3: scan ONLY the recent 21 days first so UI renders immediately,
+        // then index older dates cleanly in the background.
+        if (typeof db.getMetaRange === 'function') {
+          const cutoffMs = Date.now() - RECENT_DAYS * 86400000;
+          let recentMeta = await db.getMetaRange(cutoffMs, null);
+          if (this.historyStamp !== myStamp) return;
+          this.derivedMeta = pickMetaForDates(recentMeta);
+          if (!Object.keys(this.derivedMeta).length && (!ids || ids.length)) {
+            // Backup DB only contains records older than 21 days — fetch older range now
+            const older = await db.getMetaRange(null, cutoffMs);
+            if (this.historyStamp !== myStamp) return;
+            this.derivedMeta = pickMetaForDates(older);
+            if (sig) db.set('config', INDEX_KEY, { sig, byDate: Object.assign({}, this.derivedMeta) }).catch(() => {});
+          } else {
+            fullBgTimer = setTimeout(async () => {
+              try {
+                if (this.historyStamp !== myStamp) return;
+                const older = await db.getMetaRange(null, cutoffMs);
+                if (this.historyStamp !== myStamp) return;
+                const olderByDate = pickMetaForDates(older);
+                let addedOlder = false;
+                Object.keys(olderByDate).forEach(d => {
+                  if (!this.derivedMeta[d]) {
+                    this.derivedMeta[d] = olderByDate[d];
+                    addedOlder = true;
+                  }
+                });
+                if (sig) db.set('config', INDEX_KEY, { sig, byDate: Object.assign({}, this.derivedMeta) }).catch(() => {});
+                if (addedOlder && $('tab-comparison')?.classList.contains('active')) {
+                  populateDateSelects(this.dates());
+                }
+              } catch (er) { /* ignore background index error */ }
+            }, 150);
+          }
+          return;
+        }
+
+        // Legacy fallback if DB helpers unavailable
+        const recs = await db.getAllRecords();
+        if (this.historyStamp !== myStamp) return;
+        const meta = recs.map(r => ({
+          id: r.id, timestamp: r.timestamp, date: r.date, time: r.time,
+          filename: r.filename, hasRaw: Array.isArray(r.rawData) && r.rawData.length > 0,
+          isMock: this.isMockRecord(r)
+        }));
+        this.derivedMeta = pickMetaForDates(meta);
+      } catch (e) {
+        console.warn('[Comparison] loadHistory failed', e);
+      }
+    },
+
+    async ensureSnapshots(dates) {
+      const db = await this.open();
+      const sk = scopeKey();
+      const today = ymd(new Date());
+      const needed = (dates || []).filter(d => {
+        if (!d || this.captures[d]) return false;
+        const m = this.derivedMeta[d];
+        if (!m || m.source === 'live') return false;
+        const cur = this.derived[d];
+        const sc = this.derivedScope[d];
+        if (!cur || !sc || sc.pickId !== m.pickId || sc.scope !== sk) return true;
+        return false;
       });
-      Object.keys(byDate).forEach(date => {
-        const list = byDate[date];
-        const target = new Date(`${date}T${String(EOD_HOUR).padStart(2, '0')}:00:00`).getTime();
-        // Prefer the latest record at/before 10 PM; otherwise the earliest after it
-        const before = list.filter(r => r.timestamp <= target + 30 * 60000).sort((a, b) => b.timestamp - a.timestamp);
-        const after = list.filter(r => r.timestamp > target + 30 * 60000).sort((a, b) => a.timestamp - b.timestamp);
-        const pick = before[0] || after[0];
-        if (!pick) return;
-        const time = pick.time || hhmm(pick.timestamp);
-        this.derived[date] = buildSnapshot(pick.rawData, {
-          date, time, source: 'history',
-          label: pick.filename || 'Sync'
+      if (!needed.length) return;
+
+      await Promise.all(needed.map(async d => {
+        const m = this.derivedMeta[d];
+        let rec = null;
+        if (db && m && m.pickId != null) {
+          try {
+            rec = typeof db.getRecord === 'function' ? await db.getRecord(m.pickId) : null;
+          } catch (e) { rec = null; }
+        }
+        if (!rec && m && typeof db.getRecordsByDate === 'function') {
+          try {
+            const list = (await db.getRecordsByDate(d)).filter(r => r && Array.isArray(r.rawData) && r.rawData.length && !this.isMockRecord(r));
+            rec = list.find(r => r.id === m.pickId) || list[0] || null;
+          } catch (e) { rec = null; }
+        }
+        const snap = buildSnapshot((rec && rec.rawData) || [], {
+          date: d, time: m.time, source: 'history', label: m.label
         });
-        this.derived[date].syncCount = list.length;
-        const newest = list.reduce((a, b) => (b.timestamp > a.timestamp ? b : a));
-        this.derived[date].latestTime = newest.time || hhmm(newest.timestamp);
-      });
+        snap.syncCount = m.syncCount;
+        snap.latestTime = m.latestTime;
+        this.derived[d] = snap;
+        this.derivedScope[d] = { pickId: m.pickId, scope: sk };
+      }));
+      // Re-apply live overlay for today if today was one of the requested dates and isn't captured
+      if (dates.includes(today) && !this.captures[today]) this.addLive();
     },
 
     addLive() {
@@ -259,31 +406,40 @@
       if (!live || !live.length) return;
       const today = ymd(new Date());
       if (this.captures[today]) return;
-      const existing = this.derived[today];
-      // Live data is always at least as fresh as today's latest sync
-      // Label with the time of today's latest sync/upload (that's what the loaded data is),
-      // falling back to the clock if the data came from somewhere that wasn't logged.
-      const latestToday = (existing && existing.latestTime) || hhmm(Date.now());
-      this.derived[today] = buildSnapshot(live, {
+      const existingMeta = this.derivedMeta[today];
+      const existingSnap = this.derived[today];
+      const latestToday = (existingMeta && existingMeta.latestTime) || (existingSnap && existingSnap.latestTime) || hhmm(Date.now());
+      const snap = buildSnapshot(live, {
         date: today, time: latestToday, source: 'live', label: 'Currently loaded data'
       });
-      this.derived[today].latestTime = latestToday;
-      if (existing) this.derived[today].syncCount = existing.syncCount;
+      snap.latestTime = latestToday;
+      if (existingMeta) snap.syncCount = existingMeta.syncCount;
+      this.derived[today] = snap;
+      this.derivedMeta[today] = {
+        date: today, display: snap.display, time: latestToday, source: 'live',
+        label: 'Currently loaded data', latestTime: latestToday,
+        syncCount: snap.syncCount || 0, pickId: 'live'
+      };
+      this.derivedScope[today] = { pickId: 'live', scope: scopeKey() };
     },
 
-    async refresh() {
+    async refresh(forceRescan) {
       await this.loadCaptures();
-      await this.loadHistory();
+      await this.loadHistory(forceRescan);
       this.addLive();
       this.loaded = true;
     },
 
+    getMeta(date) {
+      return this.captures[date] || this.derived[date] || this.derivedMeta[date] || null;
+    },
+
     get(date) {
-      return this.captures[date] || this.derived[date] || null;
+      return this.captures[date] || this.derived[date] || this.derivedMeta[date] || null;
     },
 
     dates() {
-      const set = new Set([...Object.keys(this.captures), ...Object.keys(this.derived)]);
+      const set = new Set([...Object.keys(this.captures), ...Object.keys(this.derivedMeta), ...Object.keys(this.derived)]);
       return [...set].sort().reverse(); // newest first
     },
 
@@ -320,7 +476,8 @@
     sortAsc: false,
     groupBy: 'area',
     list: [],                // scoped list (after role filter)
-    view: []                 // filtered + sorted
+    view: [],                // filtered + sorted
+    rowLimit: 500
   };
 
   function loadPrefs() {
@@ -519,21 +676,17 @@
     if (rendering) {
       // Queue one more pass with merged options so no request is lost
       pendingOpts = Object.assign(pendingOpts || {}, opts, { reload: !!((pendingOpts && pendingOpts.reload) || opts.reload) });
-      return rendering.then(() => {
-        if (!pendingOpts) return;
-        const o = pendingOpts; pendingOpts = null;
-        return window.render3DayComparison(o);
-      });
+      return rendering;
     }
-    rendering = (async () => {
+    const run = (async () => {
       try {
-        if (!Store.loaded || opts.reload) await Store.refresh();
+        if (!Store.loaded || opts.reload) await Store.refresh(!!opts.forceRescan);
         else Store.addLive();
         renderCoverage();
         renderAutoStatus();
 
         const all = Store.dates();
-        if (!State.custom || State.dates.some(d => !Store.get(d))) {
+        if (!State.custom || State.dates.some(d => !Store.getMeta(d))) {
           State.custom = false;
           State.dates = defaultPeriod(false);
         }
@@ -544,6 +697,7 @@
           return;
         }
 
+        await Store.ensureSnapshots(State.dates);
         const snaps = State.dates.map(d => Store.get(d));
         updatePeriodBadge(snaps);
         renderQuality(snaps);
@@ -558,15 +712,21 @@
         console.error('[Comparison] render failed', e);
         const tb = $('comp-table-tbody');
         if (tb) tb.innerHTML = `<tr><td colspan="11" class="comp-empty">Comparison failed to render: ${esc(e.message)}</td></tr>`;
+      } finally {
+        if (rendering === run) rendering = null;
+        if (pendingOpts) {
+          const next = pendingOpts;
+          pendingOpts = null;
+          window.render3DayComparison(next);
+        }
       }
     })();
-    // Release the lock only after the promise settles (the body may finish synchronously)
-    const p = rendering;
-    p.then(() => { if (rendering === p) rendering = null; });
-    return p;
+    rendering = run;
+    return run;
   };
 
-  function refreshTable() {
+  function refreshTable(keepLimit) {
+    if (!keepLimit) State.rowLimit = 500;
     const v = applyFilters(State.list);
     sortList(v);
     State.view = v;
@@ -848,12 +1008,15 @@
   function renderRows(list) {
     const tb = $('comp-table-tbody');
     if (!tb) return;
-    setText('comp-count-info', `Showing ${list.length} of ${State.list.length} outlets`);
+    const shown = list.length > State.rowLimit ? list.slice(0, State.rowLimit) : list;
+    setText('comp-count-info', list.length > shown.length
+      ? `Showing ${shown.length} of ${list.length} outlets`
+      : `Showing ${list.length} of ${State.list.length} outlets`);
     if (!list.length) {
       tb.innerHTML = `<tr><td colspan="11" class="comp-empty">No outlets match the current filters.</td></tr>`;
       return;
     }
-    tb.innerHTML = list.map((r, i) => `
+    const rowsHtml = shown.map((r, i) => `
       <tr data-i="${i}" class="comp-row" title="Click for 3-day root-cause detail">
         <td class="comp-ro-cell">
           <div class="comp-ro-name" title="${esc(r.name)}">${esc(r.name)}</div>
@@ -873,9 +1036,10 @@
         <td><span class="badge-issue-category ${r.badge}">${esc(r.category)}</span></td>
         <td class="center"><button type="button" class="btn-view-diagnosis">Root-cause</button></td>
       </tr>`).join('');
-    tb.querySelectorAll('tr.comp-row').forEach(tr => {
-      tr.addEventListener('click', () => openDetail(State.view[+tr.dataset.i]));
-    });
+    const moreHtml = list.length > shown.length
+      ? `<tr><td colspan="11" style="text-align:center;padding:12px;"><button type="button" class="btn-secondary" id="comp-show-more-btn">Show 500 more (${list.length - shown.length} remaining)</button></td></tr>`
+      : '';
+    tb.innerHTML = rowsHtml + moreHtml;
     // sort indicators
     document.querySelectorAll('#comparison-main-table th[data-sort]').forEach(th => {
       th.classList.toggle('sort-asc', th.dataset.sort === State.sortField && State.sortAsc);
@@ -1226,7 +1390,8 @@
     $('comp-export-btn')?.addEventListener('click', window.exportComparisonData);
     $('comp-import-btn')?.addEventListener('click', openImportDialog);
     $('comp-reload-btn')?.addEventListener('click', async () => {
-      await window.render3DayComparison({ reload: true });
+      if (getDB() && getDB().invalidate) getDB().invalidate();
+      await window.render3DayComparison({ reload: true, forceRescan: true });
       toast('Comparison history reloaded.', 'info');
     });
 
@@ -1266,6 +1431,21 @@
       $('comp-hotspot-toggle').setAttribute('aria-expanded', open ? 'true' : 'false');
       $('comp-hotspot-toggle').textContent = open ? 'Hide' : 'Show';
     });
+
+    const tb = $('comp-table-tbody');
+    if (tb && !tb.dataset.compBound) {
+      tb.dataset.compBound = '1';
+      tb.addEventListener('click', e => {
+        const moreBtn = e.target.closest('#comp-show-more-btn');
+        if (moreBtn) {
+          State.rowLimit += 500;
+          refreshTable(true);
+          return;
+        }
+        const tr = e.target.closest('tr.comp-row');
+        if (tr) openDetail(State.view[+tr.dataset.i]);
+      });
+    }
 
     document.querySelectorAll('#comp-basis-toggle button').forEach(btn => btn.classList.toggle('is-on', btn.dataset.basis === State.basis));
   }

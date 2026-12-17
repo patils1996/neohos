@@ -158,14 +158,22 @@ const DB = {
     });
   },
 
+  _metaFromRecord(v) {
+    const isMock = !!(v.fileBlob && typeof v.fileBlob.size === 'number' && v.fileBlob.size < 200 &&
+      /^Belgaum_Territory_RawData_/.test(v.filename || ''));
+    return {
+      id: v.id, timestamp: v.timestamp, date: v.date, time: v.time,
+      filename: v.filename, metrics: v.metrics, dataAt: v.dataAt || null,
+      cloud: !!v.cloud, src: v.src || '',
+      hasRaw: Array.isArray(v.rawData) && v.rawData.length > 0,
+      isMock: isMock
+    };
+  },
+
   getAllMeta() {
     if (this._metaCache) return Promise.resolve(this._metaCache.slice());
     if (this._cache) {
-      const meta = this._cache.map(r => ({
-        id: r.id, timestamp: r.timestamp, date: r.date, time: r.time,
-        filename: r.filename, metrics: r.metrics, dataAt: r.dataAt || null,
-        cloud: !!r.cloud, src: r.src || ''
-      }));
+      const meta = this._cache.map(r => this._metaFromRecord(r));
       this._metaCache = meta;
       return Promise.resolve(meta.slice());
     }
@@ -179,17 +187,46 @@ const DB = {
         const cursor = e.target.result;
         if (cursor) {
           const v = cursor.value;
-          if (v) {
-            list.push({
-              id: v.id, timestamp: v.timestamp, date: v.date, time: v.time,
-              filename: v.filename, metrics: v.metrics, dataAt: v.dataAt || null,
-              cloud: !!v.cloud, src: v.src || ''
-            });
-          }
+          if (v) list.push(this._metaFromRecord(v));
           cursor.continue();
         } else {
           this._metaCache = list;
           resolve(list.slice());
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
+
+  getMetaRange(minTs, maxTs) {
+    if (this._metaCache) {
+      return Promise.resolve(this._metaCache.filter(m =>
+        (minTs == null || m.timestamp >= minTs) &&
+        (maxTs == null || m.timestamp < maxTs)
+      ));
+    }
+    if (this._cache) {
+      return Promise.resolve(this._cache
+        .filter(r => r && (minTs == null || r.timestamp >= minTs) && (maxTs == null || r.timestamp < maxTs))
+        .map(r => this._metaFromRecord(r)));
+    }
+    return new Promise((resolve, reject) => {
+      if (!this.db) return resolve([]);
+      const tx = this.db.transaction('history', 'readonly');
+      const index = tx.objectStore('history').index('timestamp');
+      let range = null;
+      if (minTs != null && maxTs != null) range = IDBKeyRange.bound(minTs, maxTs, false, true);
+      else if (minTs != null) range = IDBKeyRange.lowerBound(minTs);
+      else if (maxTs != null) range = IDBKeyRange.upperBound(maxTs, true);
+      const req = index.openCursor(range, 'prev');
+      const list = [];
+      req.onsuccess = e => {
+        const cursor = e.target.result;
+        if (cursor) {
+          if (cursor.value) list.push(this._metaFromRecord(cursor.value));
+          cursor.continue();
+        } else {
+          resolve(list);
         }
       };
       req.onerror = () => reject(req.error);

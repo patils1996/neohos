@@ -1,5 +1,5 @@
 /*! Copyright (c) 2026 the copyright owner(s) of this project. All rights reserved. See LICENSE. */
-const CACHE_NAME = 'bpcl-dashboard-v72';
+const CACHE_NAME = 'bpcl-dashboard-v73';
 const ASSETS = [
   './',
   './index.html',
