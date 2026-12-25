@@ -716,7 +716,7 @@ textarea.form-control { height: auto; padding: 10px 12px !important; }
 #kpi-details-modal .modal-container {
   width: fit-content;
   min-width: min(640px, 95%);
-  max-width: min(1240px, 96%);
+  max-width: min(1300px, 96%);
 }
 #modal-data-table th,
 #modal-data-table td {
