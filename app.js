@@ -2353,6 +2353,14 @@ window.openKpiDetailsModal = function(type) {
     return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
   };
   const escHtml = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const shortOfficer = (v) => {
+    const s = String(v == null ? '' : v).trim();
+    if (!s || /^unmapped$/i.test(s)) return escHtml(s || 'Unmapped');
+    if (/^[A-Z0-9]{1,4}$/.test(s)) return `<span class="kpi-abbr" title="${escHtml(s)}">${escHtml(s)}</span>`;
+    const parts = s.split(/[\s.]+/).filter(Boolean);
+    const abbr = parts.length >= 2 ? parts.map(p => p[0].toUpperCase()).join('') : s.slice(0, 3).toUpperCase();
+    return `<span class="kpi-abbr" title="${escHtml(s)}">${escHtml(abbr)}</span>`;
+  };
   const offCell = (v) => {
     const n = Math.max(0, Number(v) || 0);
     return n > 0
@@ -2362,19 +2370,19 @@ window.openKpiDetailsModal = function(type) {
 
   if (type === 'total') {
     title = 'Total Retail Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE", "SO", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs;
   } else if (type === 'fully') {
     title = 'Fully Online Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE", "SO", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs.filter(ro => ro.status === "Fully Online");
   } else if (type === 'partially') {
     title = 'Partially Online Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE", "SO", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs.filter(ro => ro.status === "Partially Online");
   } else if (type === 'offline') {
     title = 'Offline Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE", "SO", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs.filter(ro => ro.status === "Offline");
   } else if (type === 'mpd') {
     title = 'MPD Uptime Details (Onboarded)';
@@ -2398,7 +2406,7 @@ window.openKpiDetailsModal = function(type) {
     list = dashboardFilteredROs.slice().sort((a, b) => a.uptime - b.uptime); // copy: don't reorder the dashboard's own list
   } else if (type === 'autorsp') {
     title = 'Auto RSP Outlets';
-    headers = ["ROID", "Retail Outlet", "Sales Area", "TE Name", "SO Name", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
+    headers = ["ROID", "Retail Outlet", "Sales Area", "TE", "SO", "RA Vendor", "Auto RSP", "Offline MPD", "Offline ATG", "Uptime", "Status"];
     list = dashboardFilteredROs.filter(ro => ro.auto_rsp.toLowerCase() === "yes" || ro.auto_rsp === "Yes");
   }
   
@@ -2424,8 +2432,8 @@ window.openKpiDetailsModal = function(type) {
           escHtml(ro.roid),
           escHtml(ro.outlet_name),
           escHtml(ro.sales_area),
-          escHtml(ro.eo_name),
-          escHtml(ro.so_name),
+          shortOfficer(ro.eo_name),
+          shortOfficer(ro.so_name),
           escHtml(ro.vendor || 'Unmapped'),
           escHtml(ro.auto_rsp),
           offCell(ro.off_mpd),

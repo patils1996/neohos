@@ -714,12 +714,18 @@ textarea.form-control { height: auto; padding: 10px 12px !important; }
 }
 .modal-header h3 { font-size: 1.05rem !important; font-weight: 700 !important; color: var(--ink-900) !important; }
 #kpi-details-modal .modal-container {
-  width: 96%;
-  max-width: 1380px;
+  width: fit-content;
+  min-width: min(640px, 95%);
+  max-width: min(1240px, 96%);
 }
 #modal-data-table th,
 #modal-data-table td {
-  padding: 9px 8px !important;
+  padding: 8px 8px !important;
+}
+.kpi-abbr {
+  font-weight: 600;
+  color: var(--ink-700);
+  white-space: nowrap;
 }
 .kpi-off-count {
   display: inline-flex;
