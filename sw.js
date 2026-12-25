@@ -1,5 +1,5 @@
 /*! Copyright (c) 2026 the copyright owner(s) of this project. All rights reserved. See LICENSE. */
-const CACHE_NAME = 'bpcl-dashboard-v75';
+const CACHE_NAME = 'bpcl-dashboard-v76';
 const ASSETS = [
   './',
   './index.html',
@@ -46,6 +46,7 @@ const ASSETS = [
   './whatsapp_alerts.js',
   './whatsapp_config.js',
   './day_monitoring_config.js',
+  './mapping.json',
   './xlsx.full.min.js',
   './chart.umd.min.js',
   './favicon-32x32.png',

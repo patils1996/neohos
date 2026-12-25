@@ -229,7 +229,7 @@ async function loadMappings() {
 
   const fetchLatest = async () => {
     try {
-      const response = await fetch('mapping.json');
+      const response = await fetch('mapping.json', { cache: 'no-cache' });
       if (!response.ok) return false;
       const text = await response.text();
       if (!text || text === cachedJson) return false;
@@ -3606,7 +3606,7 @@ window.initLogin = function() {
     
     let names = [];
     if (role === 'so') {
-      names = ['Vinit S', 'Jaydip C', 'Spandan P', 'Muthukuma M', 'Saigiridhar K'];
+      names = ['Vinit S', 'Shivanshu B', 'Spandan P', 'Muthukumar M', 'Saigiridhar K'];
     } else if (role === 'eo') {
       names = ['Vasa Nagamallik', 'Sourabh Paul', 'Bhupesh Bajiya'];
     } else if (role === 'vendor') {
@@ -3636,6 +3636,10 @@ window.initLogin = function() {
   const savedUser = localStorage.getItem('bpcl_dashboard_user');
   if (savedUser) {
     window.currentUser = JSON.parse(savedUser);
+    if (window.currentUser && window.currentUser.role === 'so' && window.currentUser.username === 'Muthukuma M') {
+      window.currentUser.username = 'Muthukumar M';
+      try { localStorage.setItem('bpcl_dashboard_user', JSON.stringify(window.currentUser)); } catch (e) { /* quota */ }
+    }
     loginOverlay.style.display = 'none';
     
     // Update profile header widget
