@@ -179,23 +179,11 @@
     return caps && typeof caps === 'object' ? caps : {};
   }
 
-  function sortPaired(ts, pk) {
-    var n = ts.length;
-    if (n < 2) return;
-    var isAsc = true, isDesc = true;
-    for (var i = 1; i < n; i++) {
-      if (ts[i] < ts[i - 1]) isAsc = false;
-      if (ts[i] > ts[i - 1]) isDesc = false;
-      if (!isAsc && !isDesc) break;
-    }
-    if (isAsc) return;
-    if (isDesc) { ts.reverse(); pk.reverse(); return; }
-    var idx = new Array(n);
-    for (var j = 0; j < n; j++) idx[j] = j;
-    idx.sort(function (a, b) { return ts[a] - ts[b]; });
-    var nTs = new Array(n), nPk = new Array(n);
-    for (var k = 0; k < n; k++) { nTs[k] = ts[idx[k]]; nPk[k] = pk[idx[k]]; }
-    for (var m = 0; m < n; m++) { ts[m] = nTs[m]; pk[m] = nPk[m]; }
+  /** One outlet's readings in time order: { ts: times, pk: status codes } */
+  function readingsOf(codes, times, order) {
+    var ts = [], pk = [];
+    if (codes) for (var i = 0; i < order.length; i++) { var c = codes[order[i]]; if (c) { ts.push(times[order[i]]); pk.push(c); } }
+    return { ts: ts, pk: pk };
   }
 
   function buildSegmentsFromPacked(ts, pk, basis, now) {
@@ -237,9 +225,10 @@
     if (!model || !model.ros) return;
     var firstT = Infinity;
     model.ros.forEach(function (ro) {
-      var ft = firstTimeForBasis(ro.ts, ro.pk, basis);
+      var p = readingsOf(ro.codes, model.times, model.order);
+      var ft = firstTimeForBasis(p.ts, p.pk, basis);
       if (ft != null && ft < firstT) firstT = ft;
-      var segs = buildSegmentsFromPacked(ro.ts, ro.pk, basis, model.builtAt);
+      var segs = buildSegmentsFromPacked(p.ts, p.pk, basis, model.builtAt);
       ro.segs = segs;
       ro.firstT = ft;
       ro.streak = streakOf(segs, ft);
@@ -263,19 +252,22 @@
       live.forEach(function (ro) { var id = cleanId(ro.roid); if (id) universe.set(id, ro); });
     }
 
-    var obs = new Map();   // roid -> { ts: number[], pk: number[] }
+    // One shared time line; each outlet keeps one byte per reading (0 = not in that reading)
+    var times = [], obs = new Map();   // roid -> Uint8Array
+    var slots = 0;
+    try { slots = (await DB.getAllIds()).length; } catch (e) { /* no history yet */ }
+    slots += Object.keys(captures).length + 2;
     var meta = new Map();  // roid -> info from history rows (fallback when not in live data)
     var snapshots = 0, sources = { sync: 0, archive: 0, capture: 0 };
 
-    function addPacked(id, t, eqSt, tsSt) {
-      if (!id) return;
-      var pk = packCode(eqSt, tsSt);
-      if (!pk) return;
+    function addPacked(id, slot, pk) {
+      if (!id || !pk) return;
       if (universe && !universe.has(id)) return;
+      if (slot >= slots) slots = slot + 32;
       var a = obs.get(id);
-      if (!a) { a = { ts: [], pk: [] }; obs.set(id, a); }
-      a.ts.push(t);
-      a.pk.push(pk);
+      if (!a) { a = new Uint8Array(slots); obs.set(id, a); }
+      else if (slot >= a.length) { var b = new Uint8Array(slots); b.set(a); obs.set(id, a = b); }
+      a[slot] = pk;
     }
 
     await streamHistoryRecords(function (rec) {
@@ -287,13 +279,15 @@
       snapshots++;
       if (/HistoryArchive/i.test(rec.filename || '') || (rec.rawData[0] && rec.rawData[0].onb_mpd === undefined && rec.rawData[0].ro_online_status === undefined)) sources.archive++;
       else sources.sync++;
-      var raw = rec.rawData;
+      var raw = rec.rawData, slot = times.push(t) - 1;
       for (var i = 0; i < raw.length; i++) {
         var r = raw[i];
         var id = cleanId(r.roid);
         if (!id) continue;
         if (!universe && window.GlobalScope && !GlobalScope.matchRow(r)) continue;
-        addPacked(id, t, equipmentStatus(r), twoSlotStatus(r));
+        // rows that did not change since the last reading are the same object: reuse the code
+        if (r._pk === undefined) r._pk = packCode(equipmentStatus(r), twoSlotStatus(r)) || 0;
+        addPacked(id, slot, r._pk);
         if (!universe && !meta.has(id) && (r.outlet_name || r.sales_area)) meta.set(id, {
           outlet_name: r.outlet_name, sales_area: r.sales_area, vendor: r.vendor,
           eo_name: r.eo_name, so_name: r.so_name, mst_name: r.mst_name,
@@ -308,11 +302,12 @@
       var t = new Date(date + 'T' + (snap.time || '22:00') + ':00').getTime();
       if (isNaN(t) || t > now) return;
       snapshots++; sources.capture++;
+      var slot = times.push(t) - 1;
       Object.keys(snap.records).forEach(function (cc) {
         var r = snap.records[cc];
         var id = cleanId(cc);
         if (!universe && window.GlobalScope && !GlobalScope.match(r.territory)) return;
-        addPacked(id, t, r.eq || r.colv || null, r.colv || r.eq || null);
+        addPacked(id, slot, packCode(r.eq || r.colv || null, r.colv || r.eq || null));
         if (!universe && !meta.has(id)) meta.set(id, { outlet_name: r.name, sales_area: r.area, vendor: r.vendor, territory: r.territory });
       });
     });
@@ -324,15 +319,17 @@
       var syncedAt = (window.__sheetSync && +window.__sheetSync.at) || now;
       liveT = (+fr.dataAt && +fr.dataAt <= now) ? +fr.dataAt : syncedAt;
       if (liveT > now) liveT = now;
-      live.forEach(function (ro) { addPacked(cleanId(ro.roid), liveT, equipmentStatus(ro), twoSlotStatus(ro)); });
+      var liveSlot = times.push(liveT) - 1;
+      live.forEach(function (ro) { addPacked(cleanId(ro.roid), liveSlot, packCode(equipmentStatus(ro), twoSlotStatus(ro))); });
     }
 
+    var order = times.map(function (_, i) { return i; }).sort(function (a, b) { return times[a] - times[b]; });
     var ros = new Map();
     var firstT = Infinity;
     var ids = universe ? Array.from(universe.keys()) : Array.from(obs.keys());
     ids.forEach(function (id) {
-      var pair = obs.get(id) || { ts: [], pk: [] };
-      sortPaired(pair.ts, pair.pk);
+      var codes = obs.get(id) || null;
+      var pair = readingsOf(codes, times, order);
       var src = (universe && universe.get(id)) || meta.get(id) || {};
       var m = maps[id] || {};
       var info = {
@@ -356,10 +353,10 @@
       var ft = firstTimeForBasis(pair.ts, pair.pk, basis);
       if (ft != null && ft < firstT) firstT = ft;
       var segs = buildSegmentsFromPacked(pair.ts, pair.pk, basis, now);
-      ros.set(id, { info: info, ts: pair.ts, pk: pair.pk, segs: segs, firstT: ft, readings: pair.ts.length, streak: streakOf(segs, ft) });
+      ros.set(id, { info: info, codes: codes, segs: segs, firstT: ft, readings: pair.ts.length, streak: streakOf(segs, ft) });
     });
 
-    return { basis: basis, ros: ros, firstT: isFinite(firstT) ? firstT : null, snapshots: snapshots, sources: sources, liveT: liveT, builtAt: now };
+    return { basis: basis, times: times, order: order, ros: ros, firstT: isFinite(firstT) ? firstT : null, snapshots: snapshots, sources: sources, liveT: liveT, builtAt: now };
   }
 
   // Readings -> continuous segments [{s, e, st}] up to now

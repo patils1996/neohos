@@ -490,9 +490,10 @@
   /* ===================================================================== */
   /*  2. UPTIME HISTORY                                                     */
   /* ===================================================================== */
-  var HS_STATE = 'bpcl_hist_sync_v2', HS_OUTBOX = 'cloud_hist_outbox_v2';
-  var MAX_DAYS = 180, FULL_DAYS = 7, THIN_MS = 3 * 3600000;
-  var HS = LS.get(HS_STATE, null) || { indexVersion: '', days: {}, backfill: '' };
+  var HS_STATE = 'bpcl_hist_sync_v3', HS_OUTBOX = 'cloud_hist_outbox_v2';
+  var MAX_DAYS = 180;
+  // v3 = compressed store (history_core.js). What was already uploaded from this device is remembered from v2.
+  var HS = LS.get(HS_STATE, null) || (function () { var o = LS.get('bpcl_hist_sync_v2', null) || {}; return { indexVersion: '', backfill: o.backfill || '', backfillCaps: o.backfillCaps || '' }; })();
   var Hst = { syncing: null, pushing: false, outbox: [], done: 0, total: 0, lastSync: 0, error: '', fails: 0 };
 
   function saveHS() { LS.set(HS_STATE, HS); }
@@ -566,166 +567,43 @@
     }
   }
 
-  /* ---- day file → history records ---- */
-  function telemetryStatus(onbM, onlM, onbT, onlT) {
-    var onb = onbM + onbT, onl = onlM + onlT;
-    if (onb > 0 && onl > 0) return onl >= onb ? 'Fully Online' : 'Partially Online';
-    return 'Offline';
-  }
-  function expandRow(r, m) {
-    m = m || [];
-    return {
-      roid: r[0], outlet_name: m[0] || '', sales_area: m[1] || 'Unmapped', vendor: m[2] || '', territory: m[3] || '',
-      onb_mpd: r[1], onl_mpd: r[2], onb_tnk: r[3], onl_tnk: r[4],
-      ro_online_status: CODE_LABEL[r[5]] || '', status: telemetryStatus(r[1], r[2], r[3], r[4]),
-      auto_rsp: r[6] ? 'Yes' : 'No'
-    };
-  }
-  function metricsOf(rows) {
-    var m = { totalROs: 0, fullyOnline: 0, partiallyOnline: 0, offline: 0, onbM: 0, onlM: 0, onbT: 0, onlT: 0, rsp: 0 };
-    rows.forEach(function (r) {
-      m.totalROs++;
-      if (r.status === 'Fully Online') m.fullyOnline++; else if (r.status === 'Partially Online') m.partiallyOnline++; else m.offline++;
-      m.onbM += r.onb_mpd; m.onlM += r.onl_mpd; m.onbT += r.onb_tnk; m.onlT += r.onl_tnk;
-      if (r.auto_rsp === 'Yes') m.rsp++;
-    });
-    return {
-      totalROs: m.totalROs, fullyOnline: m.fullyOnline, partiallyOnline: m.partiallyOnline, offline: m.offline,
-      uptime: (m.onbM + m.onbT) ? (m.onlM + m.onlT) / (m.onbM + m.onbT) : 0,
-      mpdUptime: m.onbM ? m.onlM / m.onbM : 0,
-      tankUptime: m.onbT ? m.onlT / m.onbT : 0,
-      autoRspPct: m.totalROs ? m.rsp / m.totalROs : 0
-    };
-  }
-  function statusSig(state) {
-    var ids = Object.keys(state).sort(), s = '';
-    for (var i = 0; i < ids.length; i++) {
-      var r = state[ids[i]];
-      s += ids[i] + (r[5] || telemetryStatus(r[1], r[2], r[3], r[4]).charAt(0)) + ',';
-    }
-    return s;
-  }
-  var SRC_LABEL = { server: 'Cloud history (Google Sheet)', sync: 'Cloud history (dashboard sync)', upload: 'Cloud history (uploaded file)', capture: 'Cloud history (10 PM capture)' };
-
-  function recordsFromDay(date, data) {
-    var readings = (data.readings || []), state = {}, snaps = [];
-    readings.forEach(function (rd) {
-      if (rd.f) { state = {}; rd.f.forEach(function (r) { state[r[0]] = r; }); }
-      else {
-        state = Object.assign({}, state);
-        (rd.d || []).forEach(function (r) { state[r[0]] = r; });
-        (rd.x || []).forEach(function (id) { delete state[id]; });
-      }
-      snaps.push({ t: rd.t, src: rd.src, state: state });
-    });
-    snaps.sort(function (a, b) { return a.t - b.t; });
-    var old = date < ymd(Date.now() - FULL_DAYS * 86400000);
-    var keep = snaps;
-    if (old && snaps.length > 2) {
-      keep = [];
-      var lastSig = null, lastT = 0;
-      snaps.forEach(function (s, i) {
-        var sig = statusSig(s.state);
-        if (sig !== lastSig || s.t - lastT >= THIN_MS || i === snaps.length - 1) { keep.push(s); lastSig = sig; lastT = s.t; }
-      });
-    }
-    var meta = data.meta || {};
-    return keep.map(function (s) {
-      var raw = Object.keys(s.state).map(function (id) { return expandRow(s.state[id], meta[id]); });
-      var d = new Date(s.t);
-      return {
-        id: s.t, timestamp: s.t, date: date, time: pad(d.getHours()) + ':' + pad(d.getMinutes()),
-        filename: SRC_LABEL[s.src] || 'Cloud history', cloud: true, src: s.src,
-        metrics: metricsOf(raw), rawData: raw, dataAt: s.t
-      };
-    });
-  }
-
-  /** Replace this day's cloud records; drop local sync copies of the same readings. */
-  function mergeDayIntoDB(db, date, recs) {
-    return new Promise(function (resolve, reject) {
-      var times = recs.map(function (r) { return r.timestamp; });
-      var near = function (t) { for (var i = 0; i < times.length; i++) if (Math.abs(times[i] - t) <= 120000) return times[i]; return null; };
-      var skip = {};
-      var tx = db.db.transaction('history', 'readwrite');
-      var store = tx.objectStore('history');
-      var req = store.index('date').openCursor(IDBKeyRange.only(date));
-      req.onsuccess = function (e) {
-        var cur = e.target.result;
-        if (cur) {
-          var v = cur.value;
-          if (v.cloud) cur.delete();
-          else if (Array.isArray(v.rawData)) {
-            var m = near(effTime(v));
-            if (m !== null) {
-              if (v.fileBlob) skip[m] = 1;            // keep the uploaded file (it can be downloaded)
-              else if (/Live_Sync/i.test(v.filename || '')) cur.delete();
-            }
-          }
-          cur.continue();
-        } else {
-          recs.forEach(function (r) {
-            if (skip[r.timestamp]) return;
-            store.put(r);
-          });
-        }
-      };
-      req.onerror = function () { reject(req.error); };
-      tx.oncomplete = function () { resolve(); };
-      tx.onerror = function () { reject(tx.error); };
-      tx.onabort = function () { reject(tx.error || new Error('aborted')); };
-    });
-  }
-
-  async function fetchDays(dates) {
-    var gz = typeof DecompressionStream !== 'undefined';
-    var res = await apiGet({ action: 'historyDays', dates: dates.join(','), gz: gz ? '1' : '0' }, 90000);
-    if (res.gz) return JSON.parse(await gunzipB64(res.gz));
-    return { days: res.days || {}, more: res.more || [] };
-  }
-
+  /**
+   * Keeps the compressed copy on this device equal to the cloud history.
+   * Download, unpacking and saving run in history_worker.js; only new or changed
+   * days are fetched, newest first.
+   */
   async function syncHistory(force) {
     if (!configured()) return;
     if (Hst.syncing) return Hst.syncing;
     Hst.syncing = (async function () {
       var db = await dbReady();
-      if (!db) return;
+      if (!db || !window.HistoryStore) return;
       try {
         var idx = await apiGet({ action: 'historyIndex', since: force ? '' : HS.indexVersion }, 30000);
         if (!idx.days && !idx.unchanged) return; // old backend
         Hst.lastSync = Date.now();
-        if (idx.unchanged) return;
+        if (idx.unchanged) { Hst.error = ''; await HistoryStore.migrate(); return; }
+        var saved = await HistoryStore.savedDays();
         var cutoff = ymd(Date.now() - MAX_DAYS * 86400000);
-        var want = idx.days.filter(function (d) { return d[0] >= cutoff && String(HS.days[d[0]] || '') !== String(d[2]); })
+        var want = idx.days.filter(function (d) { return d[0] >= cutoff && String(saved[d[0]] || '') !== String(d[2]); })
           .map(function (d) { return d[0]; }).sort().reverse(); // newest first
         Hst.total = want.length; Hst.done = 0;
-        var isMob = (typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 4) || (typeof window !== 'undefined' && window.innerWidth <= 768);
-        var batchSize = isMob ? 2 : 5;
-        var changed = 0;
+        var c = cfg(), changed = 0, tries = {}, skipped = false;
         while (want.length) {
-          var batch = want.splice(0, batchSize);
-          var res = await fetchDays(batch);
-          (res.more || []).forEach(function (d) { if (want.indexOf(d) === -1) want.unshift(d); });
-          for (var date in res.days) {
-            var day = res.days[date];
-            delete res.days[date];
-            if (!day || !day.json) continue;
-            var upd = day.upd;
-            var recs = recordsFromDay(date, JSON.parse(day.json));
-            day = null;
-            await mergeDayIntoDB(db, date, recs);
-            recs = null;
-            HS.days[date] = upd;
-            Hst.done++; changed++;
-            saveHS();
-            await new Promise(function (r) { setTimeout(r, 30); });
-          }
-          if (changed) { db.invalidate(); notifyPages(false); }
+          var batch = want.splice(0, 3);
+          var res = await HistoryStore.fetchDays(c.url, c.key, batch);
+          batch.forEach(function (d) {
+            if (res.saved.indexOf(d) !== -1) { Hst.done++; changed++; return; }
+            tries[d] = (tries[d] || 0) + 1;               // the server left it out of a big answer: ask again
+            if (tries[d] < 3) want.unshift(d); else skipped = true;
+          });
+          if (changed) notifyPages(false);
         }
-        HS.indexVersion = String(idx.version || '');
+        if (!skipped) HS.indexVersion = String(idx.version || '');
         saveHS();
-        if (changed) { db.invalidate(); notifyPages(true); }
+        if (changed) notifyPages(true);
         Hst.error = '';
+        await HistoryStore.migrate();   // uploads and readings of the old, uncompressed history (once)
         backfill(); // once per device
       } catch (e) {
         Hst.error = e.message || String(e);
@@ -758,19 +636,8 @@
       var db = await dbReady();
       if (!db) return;
       var since = Number(HS.backfill || 0);
-      var isEligible = function (r) {
-        if (!r || r.cloud || !Array.isArray(r.rawData) || !r.rawData.length || r.rawData[0].onb_mpd === undefined) return false;
-        if (r.fileBlob && r.fileBlob.size < 200 && /^Belgaum_Territory_RawData_/.test(r.filename || '')) return false; // demo data
-        return effTime(r) > since;
-      };
-      var list = [];
-      if (typeof db.forEachRecord === 'function') {
-        await db.forEachRecord(function (r) {
-          if (isEligible(r)) list.push({ rawData: r.rawData, timestamp: r.timestamp, dataAt: r.dataAt, fileBlob: r.fileBlob });
-        });
-      } else {
-        list = (await db.getAllRecords()).filter(isEligible);
-      }
+      // list only; each reading is opened when its turn comes
+      var list = (await db.getAllMeta()).filter(function (r) { return !r.cloud && r.hasRaw && r.auto && !r.isMock && effTime(r) > since; });
       list.sort(function (a, b) { return effTime(a) - effTime(b); });
 
       // 10 PM captures from the Comparison page
@@ -794,10 +661,12 @@
       }
 
       for (var i = 0; i < list.length; i += 4) {
-        var batch = list.slice(i, i + 4).map(function (r) {
-          var c = compactRows(r.rawData);
-          return { t: effTime(r), rows: c.rows, meta: c.meta, src: r.fileBlob ? 'upload' : 'sync' };
-        }).filter(function (x) { return x.rows.length; });
+        var batch = [];
+        for (var k = i; k < Math.min(i + 4, list.length); k++) {
+          var full = await db.getRecord(list[k].id, { full: true });
+          var c = compactRows(full && full.rawData);
+          if (c.rows.length) batch.push({ t: effTime(list[k]), rows: c.rows, meta: c.meta, src: list[k].fileBlob ? 'upload' : 'sync' });
+        }
         if (batch.length) await apiPost({ action: 'pushHistory', readings: batch }, 120000);
         HS.backfill = String(effTime(list[Math.min(i + 3, list.length - 1)]));
         saveHS();
@@ -843,7 +712,10 @@
   function init() {
     if (R.loaded || R.outbox.length) rebuildShared();
     showStatus();
-    if (!configured()) return;
+    if (!configured()) {
+      if (window.HistoryStore) setTimeout(function () { HistoryStore.migrate(); }, 500);
+      return;
+    }
     poll(true).then(function () { startPolling(); });
     setTimeout(async function () {
       if (window.__sheetSync && window.__sheetSync.busy) {

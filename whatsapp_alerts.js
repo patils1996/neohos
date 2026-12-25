@@ -235,22 +235,18 @@
     try { if (!db.db) await db.open(); } catch (e) { return Drops; }
     const today = new Date();
     const yStr = ymd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1));
-    let records = [];
+    // Yesterday's reading nearest 10 PM: chosen from the list, only that one is opened
+    let base = null, best = Infinity, pick = null;
     try {
-      records = typeof db.getRecordsByDate === 'function'
-        ? await db.getRecordsByDate(yStr)
-        : (await db.getAllRecords()).filter(r => r && r.date === yStr);
+      const day = new Date(yStr + 'T00:00:00').getTime();
+      (await db.getMetaRange(day - 86400000, day + 2 * 86400000)).forEach(r => {
+        if (r.date !== yStr || !r.hasRaw || r.isMock || !r.auto) return;
+        const [h, m] = String(r.time || '00:00').split(':').map(Number);
+        const diff = Math.abs(h * 60 + m - 22 * 60);
+        if (diff < best) { best = diff; pick = r; }
+      });
+      if (pick) base = await db.getRecord(pick.id);
     } catch (e) { return Drops; }
-    records = records.filter(r => r && Array.isArray(r.rawData) && r.rawData.length && !isMockRecord(r) && typeof r.rawData[0] === 'object' && !Array.isArray(r.rawData[0]));
-    if (!records.length) return Drops;
-
-    const yRecs = records.filter(r => r.date === yStr);
-    let base = null, best = Infinity;
-    yRecs.forEach(r => {
-      const [h, m] = String(r.time || '00:00').split(':').map(Number);
-      const diff = Math.abs(h * 60 + m - 22 * 60);
-      if (diff < best) { best = diff; base = r; }
-    });
     if (!base) return Drops; // no real baseline for yesterday -> no automatic alerts
     Drops.baseline = base;
     const bmap = {};

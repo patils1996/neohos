@@ -73,10 +73,7 @@
 
   /* ------------------------------------------------------- history loading */
   function isAutomationRecord(rec) {
-    if (!rec || !Array.isArray(rec.rawData) || !rec.rawData.length) return false;
-    var r0 = rec.rawData[0] || {};
-    if (r0.station_name !== undefined) return false;           // EVCS snapshot
-    return r0.roid !== undefined;
+    return !!(rec && rec.hasRaw && rec.auto);                  // auto: uptime data (not EVCS)
   }
 
   async function loadHistory() {
@@ -85,7 +82,7 @@
     if (db) {
       try {
         if (!db.db) await db.open();
-        recs = await db.getAllRecords();
+        recs = await db.getAllMeta();       // list only; rows are opened when needed
       } catch (e) { console.warn('[DayEndMIS] history read failed', e); }
     }
     recs = (recs || []).filter(isAutomationRecord)
@@ -96,6 +93,36 @@
     recs.forEach(function (r) { (S.byDate[r.date] = S.byDate[r.date] || []).push(r); });
     S.dates = Object.keys(S.byDate).sort().reverse();
     S.statusCache = {};
+  }
+
+  function scopeKey() { return window.GlobalScope ? GlobalScope.get().join('|') : ''; }
+
+  /** Open the rows of the report and comparison readings; close all others. */
+  async function openRows() {
+    var sk = scopeKey(), keep = [S.reportKey, S.compareKey].map(findRecord).filter(Boolean);
+    S.records.forEach(function (r) { if (r.rawData && keep.indexOf(r) === -1) r.rawData = null; });
+    for (var i = 0; i < keep.length; i++) {
+      var r = keep[i];
+      if (r.rawData && r.rowsScope === sk) continue;
+      var full = await getDB().getRecord(r.id);
+      r.rawData = (full && full.rawData) || [];
+      r.rowsScope = sk;
+    }
+  }
+
+  /** "Offline for n day-ends": open earlier Day Ends one by one, only while some outlet is still in its run. */
+  async function openStreaks() {
+    var snap = getSnapshot(S.reportKey);
+    if (!snap) return;
+    var open = applyFilters(computeROs(snap.rawData).list).filter(function (r) { return statusOf(r) === 'Offline'; }).map(function (r) { return r.roid; });
+    for (var i = 0; i < S.dates.length && open.length; i++) {
+      if (S.dates[i] >= snap.date) continue;
+      var rec = S.byDate[S.dates[i]][0], had = rec.rawData;
+      if (!had && !S.statusCache[statusKey(rec)]) rec.rawData = ((await getDB().getRecord(rec.id)) || {}).rawData || [];
+      var st = statusMapFor(rec);
+      if (!had) rec.rawData = null;
+      open = open.filter(function (id) { return st[id] === 'Offline'; });
+    }
   }
 
   function hasLive() {
@@ -286,8 +313,11 @@
   }
 
   /** {roid: status} for a history record (cached), honouring role + filters + basis. */
+  function statusKey(rec) {
+    return rec.id + '|' + S.basis + '|' + (window.GlobalScope ? GlobalScope.get().join(',') : '') + '|' + S.filters.area.join(',') + '|' + S.filters.te.join(',') + '|' + S.filters.vendor.join(',');
+  }
   function statusMapFor(rec) {
-    var ck = rec.id + '|' + S.basis + '|' + (window.GlobalScope ? GlobalScope.get().join(',') : '') + '|' + S.filters.area.join(',') + '|' + S.filters.te.join(',') + '|' + S.filters.vendor.join(',');
+    var ck = statusKey(rec);
     if (S.statusCache[ck]) return S.statusCache[ck];
     var out = {};
     applyFilters(computeROs(rec.rawData).list).forEach(function (ro) { out[ro.roid] = statusOf(ro); });
@@ -668,9 +698,25 @@
     });
   }
 
-  function recompute() {
-    S.statusCache = {};
-    S.report = buildReport();
+  var turn = 0;
+  /** refill: also rebuild the filter lists (after another reading was chosen) */
+  async function recompute(refill) {
+    var mine = ++turn;
+    try {
+      await openRows();
+      if (mine !== turn) return;                 // a newer choice was made meanwhile
+      if (refill) renderFilterOptions();
+      S.statusCache = {};
+      await openStreaks();
+      if (mine !== turn) return;
+      show(buildReport());
+    } catch (e) {
+      console.error('[DayEndMIS] report failed', e);
+      if (mine === turn) setState('empty', 'Could not build the report: ' + esc(e.message));
+    }
+  }
+  function show(report) {
+    S.report = report;
     if (!S.report) {
       setState('empty', S.dates.length || hasLive()
         ? 'Select a report date to build the Day End MIS.'
@@ -1050,10 +1096,10 @@
     S.bound = true;
     $('dem-date').addEventListener('change', function () {
       S.reportKey = '';
-      renderSnapshotOptions(); renderCompareOptions(true); renderFilterOptions(); recompute();
+      renderSnapshotOptions(); renderCompareOptions(true); recompute(true);
     });
     $('dem-snapshot').addEventListener('change', function () {
-      S.reportKey = this.value; renderCompareOptions(false); renderFilterOptions(); recompute();
+      S.reportKey = this.value; renderCompareOptions(false); recompute(true);
     });
     $('dem-compare').addEventListener('change', function () { S.compareKey = this.value; recompute(); });
     $('dem-basis').addEventListener('change', function () { S.basis = this.value; recompute(); });
@@ -1063,7 +1109,7 @@
     $('dem-reset').addEventListener('click', function () {
       S.filters = { area: [], te: [], vendor: [] };
       S.basis = 'equipment'; $('dem-basis').value = 'equipment';
-      renderFilterOptions(); recompute();
+      recompute(true);
     });
     $('dem-refresh').addEventListener('click', function () { window.renderDayEndMIS(true); });
     $('dem-views').addEventListener('click', function (e) {
@@ -1115,8 +1161,7 @@
       renderDateOptions();
       renderSnapshotOptions();
       renderCompareOptions(!S.compareKey);
-      renderFilterOptions();
-      recompute();
+      await recompute(true);
       renderExportLog();
       if (forceReload === true) toast('Day End MIS refreshed');
     } catch (e) {

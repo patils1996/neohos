@@ -1,5 +1,5 @@
 /*! Copyright (c) 2026 the copyright owner(s) of this project. All rights reserved. See LICENSE. */
-const CACHE_NAME = 'bpcl-dashboard-v73';
+const CACHE_NAME = 'bpcl-dashboard-v74';
 const ASSETS = [
   './',
   './index.html',
@@ -34,6 +34,9 @@ const ASSETS = [
   './app.js',
   './trend.js',
   './comparison.js',
+  './history_core.js',
+  './history_store.js',
+  './history_worker.js',
   './new_logic_dashboard.js',
   './outlets_status.js',
   './outlet_history.js',

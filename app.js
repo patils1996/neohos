@@ -154,12 +154,6 @@ window.addEventListener('DOMContentLoaded', async () => {
     try {
       if (!DB.db) await DB.open();
       let latest = DB.getLatestRecord ? await DB.getLatestRecord() : null;
-      if (!latest || !Array.isArray(latest.rawData) || !latest.rawData.length) {
-        const records = await DB.getAllRecords();
-        if (records && records.length > 0) {
-          latest = [...records].sort((a, b) => b.timestamp - a.timestamp)[0];
-        }
-      }
       if (latest) {
         console.log("Restoring latest uploaded data from IndexedDB:", latest.filename);
         
@@ -4408,8 +4402,11 @@ async function processSheetWorkbook(arrayBuffer, fp, ctx) {
   const timeStr = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
   if (!DB.db) await DB.open();
   const dataFp = rowsFingerprint(window.rawDataRows);
-  const latest = DB.getLatestRecord ? await DB.getLatestRecord() : (await DB.getAllRecords())[0];
-  if (!latest || latest.dataFp !== dataFp || latest.date !== dateStr) {
+  const latest = await DB.getLatestMeta();
+  // The cloud history already holds this reading (same sheet time): no second copy on this device
+  const dataAt = (window.DataFreshness && DataFreshness.get().dataAt) || 0;
+  const inCloud = !!(latest && latest.cloud && dataAt && Math.abs(latest.timestamp - dataAt) <= 120000);
+  if (!inCloud && (!latest || latest.dataFp !== dataFp || latest.date !== dateStr)) {
     const compactRaw = (window.rawDataRows || []).map(r => ({
       roid: r.roid, outlet_name: r.outlet_name, sales_area: r.sales_area, territory: r.territory, vendor: r.vendor,
       onb_mpd: r.onb_mpd, onl_mpd: r.onl_mpd, onb_tnk: r.onb_tnk, onl_tnk: r.onl_tnk,

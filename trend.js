@@ -668,8 +668,7 @@ async function loadUploadHistory() {
     await DB.open();
   }
   
-  const scoped = !!(window.GlobalScope && GlobalScope.active());
-  let records = scoped ? await DB.getAllRecords() : await DB.getAllMeta();
+  let records = await DB.getTrendRecords();
   
   records = scopeTrendRecords(records);
 
@@ -703,8 +702,7 @@ window.setTrendDatePreset = async function(preset) {
     return;
   }
   
-  const scoped = !!(window.GlobalScope && GlobalScope.active());
-  let records = scoped ? await DB.getAllRecords() : await DB.getAllMeta();
+  let records = await DB.getTrendRecords();
   records = scopeTrendRecords(records);
   const dates = records.map(r => r.date).filter(Boolean).sort();
   
@@ -798,8 +796,7 @@ function formatDateShort(dateStr) {
 window.renderHistoryAndCharts = async function(recordsList) {
   let records = recordsList;
   if (!records) {
-    const scoped = !!(window.GlobalScope && GlobalScope.active());
-    records = scoped ? await DB.getAllRecords() : await DB.getAllMeta();
+    records = await DB.getTrendRecords();
   }
   records = scopeTrendRecords(records);
   
@@ -1009,27 +1006,21 @@ function formatDateString(dateStr) {
 // Actions from History List Table
 window.restoreHistoricalUpload = async function(id) {
   try {
-    const tx = DB.db.transaction('history', 'readonly');
-    const store = tx.objectStore('history');
-    const req = store.get(id);
-    req.onsuccess = () => {
-      const record = req.result;
-      if (record && record.rawData) {
-        // Clear and push to main global array
-        window.rawDataRows.length = 0;
-        window.rawDataRows.push(...record.rawData);
-        
-        // Recalculate metrics in app.js
-        window.recalculateAndRefresh();
-        
-        // Update header file info
-        document.getElementById('file-meta').textContent = `Restored History: ${record.filename} (${record.date} ${record.time})`;
-        document.getElementById('file-meta').style.display = 'block';
-        document.getElementById('header-upload-wrapper').style.display = 'block';
-        
-        showToast(`Loaded historical data for ${record.date} ${record.time}!`, "success");
-      }
-    };
+    const record = await DB.getRecord(id, { full: true });
+    if (!record || !record.rawData) return;
+    // Clear and fill the main global array
+    window.rawDataRows.length = 0;
+    record.rawData.forEach(r => window.rawDataRows.push(r));
+
+    // Recalculate metrics in app.js
+    window.recalculateAndRefresh();
+
+    // Update header file info
+    document.getElementById('file-meta').textContent = `Restored History: ${record.filename} (${record.date} ${record.time})`;
+    document.getElementById('file-meta').style.display = 'block';
+    document.getElementById('header-upload-wrapper').style.display = 'block';
+
+    showToast(`Loaded historical data for ${record.date} ${record.time}!`, "success");
   } catch (err) {
     console.error(err);
     showToast("Failed to restore record", "error");
@@ -1038,29 +1029,24 @@ window.restoreHistoricalUpload = async function(id) {
 
 window.downloadHistoricalFile = async function(id) {
   try {
-    const tx = DB.db.transaction('history', 'readonly');
-    const store = tx.objectStore('history');
-    const req = store.get(id);
-    req.onsuccess = () => {
-      const record = req.result;
-      if (record) {
-        if (record.fileBlob) {
-          const blob = record.fileBlob;
-          const link = document.createElement("a");
-          link.href = URL.createObjectURL(blob);
-          link.download = record.filename;
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
-          showToast(`Downloaded: ${record.filename}`, "success");
-        } else if (record.googleDriveFileId) {
-          window.open(`https://drive.google.com/uc?export=download&id=${record.googleDriveFileId}`, '_blank');
-          showToast(`Downloading from Google Drive: ${record.filename}`, "success");
-        } else {
-          showToast("Spreadsheet file is not available for this record", "error");
-        }
-      }
-    };
+    const record = (await DB.getAllMeta()).find(r => r.id === id);
+    if (!record) return;
+    const blob = await DB.getFile(id);
+    if (blob) {
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = record.filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+      showToast(`Downloaded: ${record.filename}`, "success");
+    } else if (record.googleDriveFileId) {
+      window.open(`https://drive.google.com/uc?export=download&id=${record.googleDriveFileId}`, '_blank');
+      showToast(`Downloading from Google Drive: ${record.filename}`, "success");
+    } else {
+      showToast("Spreadsheet file is not available for this record", "error");
+    }
   } catch (err) {
     console.error(err);
     showToast("Failed to download file", "error");
